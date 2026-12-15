@@ -1,0 +1,134 @@
+{
+  "enable": {
+    "description": "启用拟人分段",
+    "type": "bool",
+    "hint": "开启后本插件接管分段：保护代码/链接/引号/编号 → 按结构/句末/软标点切分 → 按自适应段长打包。需要同时把 AstrBot 内置分段正则改为直通（见 README）。",
+    "default": true
+  },
+  "adaptive_target_ratio": {
+    "description": "自适应段长系数",
+    "type": "float",
+    "slider": {
+      "min": 0.15,
+      "max": 0.8,
+      "step": 0.01
+    },
+    "hint": "目标段长 ≈ 回复总长 × 该系数（限制在「目标段长下限~上限」之间）。真人语料：总长 21–40 字时单条约 12–17 字，111–150 字时约 46–58 字，151–220 字时约 63–85 字，对应系数约 0.38–0.42。默认 0.40。",
+    "default": 0.4
+  },
+  "target_min_len": {
+    "description": "目标段长下限（字）",
+    "type": "int",
+    "hint": "短消息的目标段长不低于这个值，避免切成 2–3 字碎片。默认 8。",
+    "default": 8
+  },
+  "target_max_len": {
+    "description": "目标段长上限（字）",
+    "type": "int",
+    "hint": "长消息的目标段长不超过这个值；结构化消息的语义单元（如列表项 标题+链接+正文）也按它聚合。默认 90。",
+    "default": 90
+  },
+  "max_len_ratio": {
+    "description": "单段硬上限系数",
+    "type": "float",
+    "slider": {
+      "min": 1.0,
+      "max": 2.5,
+      "step": 0.05
+    },
+    "hint": "单段上限 = max(32, 目标段长 × 该系数)。只有再加一个子句会超过上限时才提前封口。默认 1.3。",
+    "default": 1.3
+  },
+  "sentence_flush_ratio": {
+    "description": "句末独立成段的阈值系数",
+    "type": "float",
+    "slider": {
+      "min": 0.2,
+      "max": 1.0,
+      "step": 0.05
+    },
+    "hint": "句子以 。！？… 结尾时，长度达到「目标段长 × 该系数」（限 5~24 字）才单独成条，否则与下一句一起凑段长。短聊天默认句子够长就断，长消息里短句会合并到目标段长。默认 0.5。",
+    "default": 0.5
+  },
+  "max_segments": {
+    "description": "短回复最多分几段（下限）",
+    "type": "int",
+    "hint": "段数上限随总长自适应放大时，最少保留这么多；真人 98.8% 的发言不超过 3 条，默认 3。",
+    "default": 3
+  },
+  "max_segments_structured": {
+    "description": "长回复/结构化回复最多分几段（上限）",
+    "type": "int",
+    "hint": "长消息与结构化消息（列表/标题/表格）段数上限；结构化消息只在同一语义单元内合并，不跨列表项/表格行合并。默认 16。",
+    "default": 16
+  },
+  "structured_enabled": {
+    "description": "启用结构感知（列表/标题/表格/代码块）",
+    "type": "bool",
+    "hint": "开启后：列表项、标题、表格行、代码块是硬语义边界，列表项的「标题+链接+正文」作为一个语义单元保留；关闭后按普通聊天处理（换行仍为边界）。",
+    "default": true
+  },
+  "enable_in_groups": {
+    "description": "在群聊中启用",
+    "type": "bool",
+    "default": true
+  },
+  "enable_in_private": {
+    "description": "在私聊中启用",
+    "type": "bool",
+    "default": true
+  },
+  "skip_if_over_chars": {
+    "description": "超过多少字时不分段",
+    "type": "int",
+    "hint": "0 表示不限制。用于长答案（教程、代码说明）整体发送。",
+    "default": 0
+  },
+  "warn_on_builtin_regex": {
+    "description": "内置正则未直通时告警",
+    "type": "bool",
+    "hint": "内置分段正则若不是「不切」状态，会与本插件叠加切分。开启后首次触发时写一条警告日志。",
+    "default": true
+  },
+  "debug_log": {
+    "description": "输出分段调试日志",
+    "type": "bool",
+    "default": false
+  },
+  "jev_break_enabled": {
+    "description": "用 Jev 辅助断句（实验）",
+    "type": "bool",
+    "hint": "规则切不动、但文本偏长时，调用 Jev 从几个候选位置里挑一处最自然的断开。失败或超时会自动回退到纯规则分段，不影响发送。",
+    "default": false
+  },
+  "jev_break_threshold": {
+    "description": "Jev 断句置信阈值（%）",
+    "type": "int",
+    "hint": "只接受置信度不低于该值的断点。0.9 阈值实测 precision 88%/recall 25%，默认 85 折中；调低更容易断，但误切会增加。",
+    "default": 85
+  },
+  "jev_break_timeout_ms": {
+    "description": "Jev 断句超时（毫秒）",
+    "type": "int",
+    "hint": "超过就放弃等待、按规则结果发送，避免拖慢回复。",
+    "default": 1200
+  },
+  "jev_break_url": {
+    "description": "Jev 服务地址",
+    "type": "string",
+    "hint": "留空则自动复用 attention_gate 插件里配置的 Jev 地址。",
+    "default": ""
+  },
+  "jev_break_model": {
+    "description": "Jev 模型名",
+    "type": "string",
+    "hint": "留空则自动复用 attention_gate 的模型名。",
+    "default": ""
+  },
+  "jev_break_api_key": {
+    "description": "Jev API Key",
+    "type": "string",
+    "hint": "留空则自动复用 attention_gate 的 Key。",
+    "default": ""
+  }
+}

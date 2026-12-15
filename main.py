@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""AstrBot 拟人分段插件（V6 自适应引擎）。
+
+用「结构感知 + 自适应段长 + 聊天软切」替代单条正则分段：
+- 目标段长随回复总长缩放（默认 0.40×总长，限 8~90 字）：短聊天切出短气泡，
+  长问答/阐述气泡自然变长（真人语料实测：总长 21–40 字时单条约 12–17 字，
+  151–220 字时约 63–85 字）；
+- 普通聊天允许在 `，；：` 处软切并省掉切点标点（真人气泡 84% 不以标点结尾，
+  以「，；：」结尾仅 0.1%）；
+- 列表/标题/表格/代码块按结构切成语义单元（列表项的标题+链接+正文保留在一起），
+  结构边界不跨单元合并；长句优先在句末断开。
+
+接入方式：本插件在 on_decorating_result 钩子里把 Plain 拆成多个 Plain 组件，
+内置分段仍需保留（它负责逐段发送和间隔计算），但必须把它的正则改成直通式，
+否则会对本插件已经切好的段再切一遍。插件启动时会检查并告警。
+
+作者：AcceleratorYue
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, filter
+import asyncio
+
+from astrbot.api.message_components import Plain
+from astrbot.api.star import Context, Star
+from astrbot.core.star.filter.command import GreedyStr
+
+from . import jev_break
+from .segmenter import ENGINE_VERSION, segment
+
+VERSION = "0.2.0"
+LOG = "[SmartSegment]"
+
+# 高优先级的插件先跑。本插件要处理"最终真的会被发出去"的文本，所以排在
+# smart_reply_tag(100000)、表情包(99999)、语音接管(99000)、沉默拦截(90)
+# 之后，取 80：前面几步若已把文本换成语音或清空，这里直接跳过。
+DECORATE_PRIORITY = 80
+
+# 判定内置正则是否"直通"（完全不切）。常见写法都视为不切。
+PASSTHROUGH_HINTS = (
+    r"(?s).+",
+    r"[\s\S]+",
+    r"^[\s\S]+$",
+)
+
+
+class SmartSegmentPlugin(Star):
+    """拟人分段插件主类。"""
+
+    def __init__(self, context: Context, config: Any = None) -> None:
+        super().__init__(context)
+        self._config = config
+        self._warned_builtin = False
+        logger.info(f"{LOG} 插件 v{VERSION} 已加载（引擎 {ENGINE_VERSION}）")
+
+    # ------------------------------------------------------------ 配置读取
+
+    def _cfg(self, key: str, default: Any = None) -> Any:
+        if self._config is None:
+            return default
+        try:
+            return self._config.get(key, default)
+        except Exception:
+            return default
+
+    def _bool(self, key: str, default: bool) -> bool:
+        value = self._cfg(key, default)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on"}
+        if isinstance(value, (int, float)):
+            return bool(value)
+        return default
+
+    def _int(self, key: str, default: int, low: int, high: int) -> int:
+        try:
+            value = int(self._cfg(key, default))
+        except (TypeError, ValueError):
+            return default
+        return max(low, min(high, value))
+
+    def _float(self, key: str, default: float, low: float, high: float) -> float:
+        try:
+            value = float(self._cfg(key, default))
+        except (TypeError, ValueError):
+            return default
+        return max(low, min(high, value))
+
+    def _segment_kwargs(self) -> dict[str, Any]:
+        """从配置取分段引擎参数（V6 自适应参数）。"""
+        cap_min = self._int("max_segments", 3, 1, 10)
+        cap_max = self._int("max_segments_structured", 16, 1, 40)
+        if cap_max < cap_min:
+            cap_max = cap_min
+        return {
+            "ratio": self._float("adaptive_target_ratio", 0.40, 0.10, 1.00),
+            "target_min": self._int("target_min_len", 8, 4, 80),
+            "target_max": self._int("target_max_len", 90, 16, 200),
+            "max_ratio": self._float("max_len_ratio", 1.3, 1.0, 3.0),
+            "sentence_ratio": self._float("sentence_flush_ratio", 0.5, 0.1, 1.0),
+            "cap_min": cap_min,
+            "cap_max": cap_max,
+            "structured_enabled": self._bool("structured_enabled", True),
+        }
+
+    def _platform_enabled(self, event: AstrMessageEvent) -> bool:
+        if event.is_private_chat():
+            return self._bool("enable_in_private", True)
+        return self._bool("enable_in_groups", True)
+
+    # ------------------------------------------------------------ 内置正则检查
+
+    def _check_builtin_regex(self, umo: str | None = None) -> None:
+        """内置分段若仍在按标点切，会与本插件叠加切分，需要告警。
+
+        Args:
+            umo: 会话标识，用于读取该会话实际生效的配置。
+        """
+        if not self._bool("warn_on_builtin_regex", True) or self._warned_builtin:
+            return
+        try:
+            config = self.context.get_config(umo=umo)
+            seg = config["platform_settings"]["segmented_reply"]
+        except Exception:
+            return
+        self._warned_builtin = True
+        if not seg.get("enable", False):
+            logger.info(f"{LOG} 内置分段已关闭，逐段发送与间隔将不由内置逻辑负责")
+            return
+        regex = str(seg.get("regex", "") or "")
+        if regex.strip() in PASSTHROUGH_HINTS:
+            logger.info(f"{LOG} 内置分段正则已是直通式，接线正常")
+            return
+        logger.warning(
+            f"{LOG} 内置分段正则不是直通式（当前 {regex[:40]!r}），"
+            "会对本插件切好的段再切一遍。请把 platform_settings.segmented_reply.regex "
+            "改成 (?s).+ 并把 content_cleanup_rule 置空。"
+        )
+
+    # ------------------------------------------------------------ 钩子
+
+    @filter.on_decorating_result(priority=DECORATE_PRIORITY)
+    async def split_reply(self, event: AstrMessageEvent) -> None:
+        """把 LLM 回复的 Plain 文本替换成按真人节奏切好的多段。"""
+        try:
+            await self._split_reply(event)
+        except Exception:
+            logger.exception(f"{LOG} 分段失败，本次按原样发送")
+
+    async def _split_reply(self, event: AstrMessageEvent) -> None:
+        if not self._bool("enable", True):
+            return
+        if not self._platform_enabled(event):
+            return
+
+        result = event.get_result()
+        if result is None or not result.chain:
+            return
+        if not result.is_llm_result():
+            return
+
+        umo = ""
+        try:
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+        except Exception:
+            umo = ""
+        self._check_builtin_regex(umo or None)
+
+        # 流式结果的分段在流式阶段处理，这里不介入
+        content_type = getattr(result, "result_content_type", None)
+        if content_type is not None and getattr(content_type, "name", "") in (
+            "STREAMING_RESULT",
+            "STREAMING_FINISH",
+        ):
+            return
+
+        max_len_guard = self._int("skip_if_over_chars", 0, 0, 100000)
+        seg_kwargs = self._segment_kwargs()
+
+        new_chain = []
+        changed = False
+        for comp in result.chain:
+            if not isinstance(comp, Plain):
+                new_chain.append(comp)
+                continue
+            text = comp.text or ""
+            if not text.strip():
+                new_chain.append(comp)
+                continue
+            if max_len_guard and len(text) > max_len_guard:
+                new_chain.append(comp)
+                continue
+            try:
+                pieces = segment(text, **seg_kwargs)
+            except Exception:
+                logger.exception(f"{LOG} 引擎异常，保留原段")
+                new_chain.append(comp)
+                continue
+            # P1：规则切不动（只有 1 段）且文本偏长时，交给 Jev 高置信补一刀。
+            # 失败/超时在 jev_break 内部静默回退，不影响发送。
+            if (
+                len(pieces) == 1
+                and len(text) >= 40
+                and "\n" not in text
+                and self._bool("jev_break_enabled", False)
+            ):
+                try:
+                    pieces = await asyncio.to_thread(jev_break.refine, text, pieces, self._config)
+                except Exception:
+                    logger.debug(f"{LOG} Jev 断句异常，沿用规则结果", exc_info=True)
+            if not pieces or len(pieces) == 1:
+                new_chain.append(comp)
+                continue
+            changed = True
+            new_chain.extend(Plain(piece) for piece in pieces)
+
+        if not changed:
+            return
+
+        result.chain = new_chain
+        if self._bool("debug_log", False):
+            try:
+                joined = [c.text for c in new_chain if isinstance(c, Plain)]
+                logger.info(f"{LOG} 分段 {len(joined)} 条: {joined}")
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------ 调试命令
+
+    @filter.command("分段测试")
+    async def segment_test(self, event: AstrMessageEvent, text: str = GreedyStr) -> None:
+        """预览分段结果：/分段测试 一段文本。"""
+        if not event.is_admin():
+            return
+        raw = "" if text is GreedyStr else str(text or "").strip()
+        if not raw:
+            yield event.plain_result("用法：/分段测试 <要测试的文本>")
+            return
+        pieces = segment(raw, **self._segment_kwargs())
+        lines = [f"原文 {len(raw)} 字 → {len(pieces)} 段"]
+        for i, piece in enumerate(pieces, 1):
+            lines.append(f"{i}. [{len(piece)}字] {piece}")
+        yield event.plain_result("\n".join(lines))
+
+    async def terminate(self) -> None:
+        logger.info(f"{LOG} 插件已卸载")
