@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""拟人分段引擎 V6：结构感知 + 自适应段长 + 聊天软切。
+"""拟人分段引擎 V6.1：结构感知 + 自适应段长 + 聊天软切 + 分级语义边界。
 
 设计依据（本地群聊语料，2026-12-15 重新统计；详见仓库 ``docs/DESIGN.md``）：
 
@@ -11,7 +11,10 @@
 2. **聊天吹水在逗号/分号/冒号处换气泡并省掉标点**：真人气泡 84% 不以任何标点
    结尾，以「，；：」结尾仅 0.1%；连续多发时约 46% 的边界前一条没有句末标点、
    后一条直接接文字。因此普通聊天允许在 `，；：` 处软切（切点处吃掉标点）。
-3. **真正的问答/阐述长消息依靠结构与语义段落**：列表项、标题、表格行、代码块、
+3. **语义边界分级**（V6.1）：`。！？!?` 与英文句点是硬句末，直接成条；`；：` 是强
+   语义点（并列/总分），累计够长就成条；`~ ～ … —` 是软收尾，够长才独立；逗号只
+   用于凑段长——下一条以 `；：` 结尾时优先补完当前语义单元再断。
+4. **真正的问答/阐述长消息依靠结构与语义段落**：列表项、标题、表格行、代码块、
    空行是硬语义边界；列表项的「标题 + 链接 + 正文」是一个语义单元，可以保留
    换行；长句优先在句末（语义段落）断开；只有单个子句超过「段长目标 × 1.3」
    时才继续按 `，；：` 软切。
@@ -33,7 +36,7 @@ from __future__ import annotations
 import math
 import re
 
-ENGINE_VERSION = "v6-adaptive-20261215"
+ENGINE_VERSION = "v6.1-adaptive-20261215"
 
 # ---------------------------------------------------------------- 受保护片段
 
@@ -78,6 +81,8 @@ PROTECT_PATTERNS = [
             r"(?:[0-9]+(?:\.[0-9]+)?|[A-Za-z][0-9]*)"
         ),
     ),
+    # 比例/时间里的冒号（3：1、12:00、9:30）不是语义分隔点，整段保护，避免在「：」处切断
+    ("ratio", re.compile(r"(?<![0-9])\d{1,2}(?:\.[0-9]+)?\s*[：:]\s*\d{1,2}(?:\.[0-9]+)?")),
 ]
 
 
@@ -180,9 +185,21 @@ def _ends_with_sentence(text):
     return len(t) >= 2 and t[-1] in QUOTE_CLOSERS and t[-2] in SENT_TAIL
 
 
-def find_cuts(masked, spans=None):
-    """在遮蔽文本上找句末切点，返回每段结束下标。"""
-    cuts = []
+def _cut_kind(match_text):
+    """把 SENT_END 命中的标点串分成 hard（。！？!? / 英文句点）或 soft（~ ～ … — / ...）。"""
+    t = (match_text or "").strip()
+    if not t:
+        return "soft"
+    if t == "." or any(ch in "。！？" for ch in t):
+        return "hard"
+    if all(ch in "!?" for ch in t):
+        return "hard"
+    return "soft"
+
+
+def _find_cuts(masked, spans=None):
+    """在遮蔽文本上找句末切点，返回 [(结束下标, 边界类型)]；类型为 hard 或 soft。"""
+    cuts = {}  # end -> kind
     for match in SENT_END.finditer(masked):
         end = match.end()
         while end < len(masked):
@@ -193,10 +210,19 @@ def find_cuts(masked, spans=None):
                 nxt = masked.find(_PH, end + 1)
                 if nxt == -1:
                     break
-                end = nxt + 1
+                idx = int(masked[end + 1 : nxt]) if spans else -1
+                orig = spans[idx] if 0 <= idx < len(spans) else ""
+                # 句末后紧跟的括号注/颜文字/语义标记算句尾一部分（好。（笑）、好。&&meme:…&&）；
+                # URL、行内代码、引文、时间（~22:56）等不吞进来，避免把切点挪到片段后面
+                if orig.startswith(("（", "(", "&&")):
+                    end = nxt + 1
+                else:
+                    break
             else:
                 break
-        cuts.append(end)
+        kind = _cut_kind(match.group(0))
+        prev = cuts.get(end)
+        cuts[end] = "hard" if (kind == "hard" or prev == "hard") else (prev or kind)
 
     # 被 protect() 整段遮蔽的引文若自身以句末标点收尾（如「“快睡吧。”明天再聊」），
     # 允许在引号闭合处之后断开，既不拆开引号本身，也不把引文后文粘成一整条。
@@ -207,9 +233,16 @@ def find_cuts(masked, spans=None):
                 end = match.end()
                 nxt = masked[end : end + 1]
                 if not nxt or nxt not in "，、；：”’」』）)】》〕］｝\"]}" + SENT_TAIL:
-                    cuts.append(end)
+                    kind = _cut_kind(orig[-2])
+                    prev = cuts.get(end)
+                    cuts[end] = "hard" if (kind == "hard" or prev == "hard") else (prev or kind)
 
-    return sorted(set(cuts))
+    return sorted(cuts.items())
+
+
+def find_cuts(masked, spans=None):
+    """在遮蔽文本上找句末切点，返回每段结束下标。"""
+    return [end for end, _ in _find_cuts(masked, spans=spans)]
 
 
 # ---------------------------------------------------------------- 自适应参数
@@ -232,16 +265,15 @@ def is_structured(text):
 
 
 def _split_by_cuts(masked, spans):
-    """按句末切块（遮蔽文本），返回遮蔽片段列表。"""
-    cuts = find_cuts(masked, spans=spans)
+    """按句末切块（遮蔽文本），返回 [(遮蔽片段, 该块结尾类型 hard/soft/"")]。"""
     out, prev = [], 0
-    for end in cuts:
+    for end, kind in _find_cuts(masked, spans=spans):
         piece = masked[prev:end]
         prev = end
         if piece.strip():
-            out.append(piece)
+            out.append((piece, kind))
     if masked[prev:].strip():
-        out.append(masked[prev:])
+        out.append((masked[prev:], ""))
     return out
 
 
@@ -256,22 +288,60 @@ def _split_clauses(masked_piece):
     return parts or [masked_piece]
 
 
-def _line_clauses(masked_piece, spans):
-    """一块文本（行或结构化 unit）→ [[还原后文本, 是否句末], ...]。
+_HARD_SENT_CHARS = "。！？!?"
+_CLOSER_CHARS = "”’」』）)】》〕］｝\"]}"
 
-    块内先按句末切句，句内再按 `，；：` 切子句；句子最后一条标 ``is_sentence_end``。
+
+def _sentence_kind(text):
+    """子句/句尾的边界类型（供打包时决定是否成条）。
+
+    - ``hard``：`。！？!?` 或英文句点 → 句子结束，直接成条，不再并入下一句；
+    - ``soft``：`~ ～ … —` → 语气收尾，够长（≥ sentence_flush）或语气省略号才独立；
+    - ``strong``：`；：` → 并列/总分语义点，缓冲达到 sentence_flush 就独立；
+    - ``weak``：`，` → 只用于凑段长，不主动成条；
+    - ``""``：无标点（句子/行尾）。
+    """
+    t = (text or "").rstrip()
+    while t and t[-1] in _CLOSER_CHARS:
+        t = t[:-1].rstrip()
+    if not t:
+        return ""
+    if t.endswith("..."):
+        return "soft"
+    ch = t[-1]
+    if ch in _HARD_SENT_CHARS or ch == ".":
+        return "hard"
+    if ch in "~～…—":
+        return "soft"
+    if ch in "；：":
+        return "strong"
+    if ch in "，":
+        return "weak"
+    return ""
+
+
+def _line_clauses(masked_piece, spans):
+    """一块文本（行或结构化 unit）→ [[还原后文本, 边界类型], ...]。
+
+    块内先按句末切句；句内再按 `，；：` 切子句；每条子句带上自己的结尾类型
+    （weak/strong/soft/hard/""），供打包时决定是否成条。
+    非末块直接用切点类型（hard/soft，来自命中的句末标点），即使句末后面还挂着
+    括号注/语义标记（如「好。（笑）」「好。&&meme:…&&」）也按句末处理。
     """
     chunks = _split_by_cuts(masked_piece, spans)
     items = []
-    for ci, ch in enumerate(chunks):
+    for ci, (ch, chunk_kind) in enumerate(chunks):
         parts = _split_clauses(ch)
         restored = [restore(p, spans).strip() for p in parts]
         restored = [r for r in restored if r]
         for k, r in enumerate(restored):
-            is_sent = k == len(restored) - 1 and (
-                ci < len(chunks) - 1 or _ends_with_sentence(r)
-            )
-            items.append([r, is_sent])
+            if k == len(restored) - 1:
+                kind = chunk_kind if chunk_kind else _sentence_kind(r)
+            else:
+                kind = _sentence_kind(r)
+                if kind not in ("weak", "strong"):
+                    kind = "weak"
+            items.append([r, kind])
     return items
 
 
@@ -322,40 +392,48 @@ def _merge_pair(a, b):
 def _pack_line_items(items, *, target, max_len, sentence_flush):
     """同一行/unit 内的子句打包成 raw bubbles（保留原始标点，末尾统一清理）。
 
-    规则：
-    - 句末句子：长度达到 ``sentence_flush``（或语气省略号）时独立成条，否则
-      并入下一句一起凑到目标段长（长消息里短句聚合，短消息里句子够短就太小、
-      不会被无意义拆开）；
-    - 子句：累计长度达到 ``target`` 就封口；再拼下去会超过 ``max_len`` 也封口；
-    - 这样短消息（target≈8–15）会在 `，；：` 处大量软切出短气泡，长消息
-      （target≈60–90）则以句末/语义段落为主，气泡自然变长。
+    V6.1 规则（按"语义边界强度"分级）：
+
+    - **硬句末**（`。！？!?` / 英文句点）：直接成条，不再与下一句合并。句末标点本身
+      就是一句话的语义段落边界（8 字的「搭着用最顺手呀。」也应独立成条）；
+    - **强分隔**（`；：`）与**软句末**（`~ ～ … —`）：缓冲达到 ``sentence_flush``
+      （或起首语气省略号 `唔……`）就独立成条，否则并入后文继续凑段长；
+    - **逗号**（`，`）：只用于凑段长——缓冲达到 ``target`` 才封口，再拼会超过
+      ``max_len`` 也封口；如果下一条子句以 ``；：`` 结尾且合起来不超 ``max_len``，
+      优先让它把当前语义单元补完再断，不会在逗号处把并列语义提前切断。
     """
     bubbles, buf = [], ""
-    for text, is_sent in items:
+    prev_kind = ""
+    for text, kind in items:
         if not buf:
             buf = text
         else:
             blen = len(buf.rstrip())
             clen = len(text)
-            flush = False
-            if is_sent and _ends_with_sentence(buf) and (
-                blen >= sentence_flush or _INTERJECTION_ELLIPSIS_RE.match(buf.strip())
-            ):
-                flush = True
-            elif blen >= target or blen + clen > max_len:
-                flush = True
+            if prev_kind in ("soft", "strong"):
+                # 上一段是短尾（未达 sentence_flush 才没独立），继续凑；超限才断
+                flush = blen >= target or blen + clen > max_len
+            elif kind == "strong" and blen + clen <= max_len:
+                # 下一条子句以 ；： 结束：让它补完当前语义单元，不在逗号处提前断
+                flush = False
+            else:
+                flush = blen >= target or blen + clen > max_len
             if flush:
                 bubbles.append(buf)
                 buf = text
             else:
                 buf += text
-        if is_sent and buf:
+        prev_kind = kind
+        if kind == "hard" and buf:
+            bubbles.append(buf)
+            buf = ""
+            prev_kind = ""
+        elif kind in ("soft", "strong") and buf:
             tail = buf.rstrip()
-            if _ends_with_sentence(tail) and (
-                len(tail) >= sentence_flush or _INTERJECTION_ELLIPSIS_RE.match(tail.strip())
-            ):
+            if len(tail) >= sentence_flush or _INTERJECTION_ELLIPSIS_RE.match(tail.strip()):
                 bubbles.append(buf)
                 buf = ""
+                prev_kind = ""
     if buf.strip():
         bubbles.append(buf)
     return bubbles
