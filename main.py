@@ -27,16 +27,14 @@ from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-import asyncio
-
 from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.command import GreedyStr
 
 from . import jev_break
-from .segmenter import ENGINE_VERSION, segment
+from .segmenter import ENGINE_VERSION, is_structured_text, segment
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 LOG = "[SmartSegment]"
 
 # 高优先级的插件先跑。本插件要处理"最终真的会被发出去"的文本，所以排在
@@ -184,7 +182,6 @@ class SmartSegmentPlugin(Star):
             return
 
         max_len_guard = self._int("skip_if_over_chars", 0, 0, 100000)
-        seg_kwargs = self._segment_kwargs()
 
         new_chain = []
         changed = False
@@ -200,23 +197,11 @@ class SmartSegmentPlugin(Star):
                 new_chain.append(comp)
                 continue
             try:
-                pieces = segment(text, **seg_kwargs)
+                pieces, _jev_used = await self._segment_with_jev(text)
             except Exception:
                 logger.exception(f"{LOG} 引擎异常，保留原段")
                 new_chain.append(comp)
                 continue
-            # P1：规则切不动（只有 1 段）且文本偏长时，交给 Jev 高置信补一刀。
-            # 失败/超时在 jev_break 内部静默回退，不影响发送。
-            if (
-                len(pieces) == 1
-                and len(text) >= 40
-                and "\n" not in text
-                and self._bool("jev_break_enabled", False)
-            ):
-                try:
-                    pieces = await asyncio.to_thread(jev_break.refine, text, pieces, self._config)
-                except Exception:
-                    logger.debug(f"{LOG} Jev 断句异常，沿用规则结果", exc_info=True)
             if not pieces or len(pieces) == 1:
                 new_chain.append(comp)
                 continue
@@ -234,6 +219,48 @@ class SmartSegmentPlugin(Star):
             except Exception:
                 pass
 
+    async def _segment_with_jev(self, text: str) -> tuple[list[str], bool]:
+        """规则分段 + 可选的 AstrBot DecisionService（Jev）语义辅助。"""
+        seg_kwargs = self._segment_kwargs()
+        jev_on = self._bool("jev_break_enabled", False)
+        jev_used = False
+        soft_scores = None
+        if jev_on:
+            try:
+                soft_scores = await jev_break.score_soft_cuts_async(
+                    text, self._config, context=self.context
+                )
+                if soft_scores:
+                    jev_used = True
+            except Exception:
+                logger.debug(f"{LOG} Jev 软边界打分异常，回退规则", exc_info=True)
+                soft_scores = None
+
+        pieces = segment(
+            text,
+            **seg_kwargs,
+            soft_scores=soft_scores,
+            jev_threshold=self._int("jev_break_threshold", 82, 50, 99) / 100.0,
+            jev_veto=self._int("jev_veto_threshold", 35, 0, 70) / 100.0,
+        )
+
+        # 结构化回复按分点/语义单元分段，不再交给 Jev 按语气词拆散
+        if jev_on and pieces and not (seg_kwargs.get("structured_enabled", True) and is_structured_text(text)):
+            try:
+                refined = await jev_break.split_overlong_pieces_async(
+                    pieces,
+                    self._config,
+                    context=self.context,
+                    cap_max=seg_kwargs["cap_max"],
+                )
+                if refined != pieces:
+                    pieces = refined
+                    jev_used = True
+            except Exception:
+                logger.debug(f"{LOG} Jev 过长段切分异常，沿用规则结果", exc_info=True)
+
+        return pieces, jev_used
+
     # ------------------------------------------------------------ 调试命令
 
     @filter.command("分段测试")
@@ -245,8 +272,9 @@ class SmartSegmentPlugin(Star):
         if not raw:
             yield event.plain_result("用法：/分段测试 <要测试的文本>")
             return
-        pieces = segment(raw, **self._segment_kwargs())
-        lines = [f"原文 {len(raw)} 字 → {len(pieces)} 段"]
+        pieces, jev_used = await self._segment_with_jev(raw)
+        tag = "（规则+Jev）" if jev_used else "（纯规则）"
+        lines = [f"原文 {len(raw)} 字 → {len(pieces)} 段{tag}"]
         for i, piece in enumerate(pieces, 1):
             lines.append(f"{i}. [{len(piece)}字] {piece}")
         yield event.plain_result("\n".join(lines))

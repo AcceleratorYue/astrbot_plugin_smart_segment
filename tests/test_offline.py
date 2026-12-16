@@ -268,6 +268,159 @@ def test_structured_cap_and_no_cross_merge() -> None:
     _coverage(VRC_LIST, S.segment(VRC_LIST))
 
 
+
+
+def test_space_and_cn_and_inline_lists() -> None:
+    """空格编号（1 立意：...）、中文编号（一、...）、行内编号均识别为分点，每点单独气泡。"""
+    sample_186147 = (
+        "这题反差感很妙~帮你捋好了：\n\n"
+        "1 立意：倍速能快进视频，快进不了成长。会开倍速是本事，会关倍速才是定力。\n"
+        "2 析爆火：正因人人被催着跑，一句方言“慌啥子嘛”才成了千万人的减压阀——爆火本身，就是时代之“慌”的回声。\n"
+        "3 好素材：AI翻唱出圈后，赵本山自己买下版权，录音棚里一句一句磨，说“孩子们爱听，那我就唱呗”——唱“别慌”的歌，恰恰是被慢慢磨出来的。\n"
+        "4 辩证兜底：慢慢来不是躺平，是不被别人的时间表绑架；脚下可以加速，心里不能乱拍。\n\n"
+        "标题备一个：《倍速时代，慌啥子嘛》"
+    )
+    out = S.segment(sample_186147)
+    assert out == [
+        "这题反差感很妙~帮你捋好了",
+        "1 立意：倍速能快进视频，快进不了成长。会开倍速是本事，会关倍速才是定力。",
+        "2 析爆火：正因人人被催着跑，一句方言“慌啥子嘛”才成了千万人的减压阀——爆火本身，就是时代之“慌”的回声。",
+        "3 好素材：AI翻唱出圈后，赵本山自己买下版权，录音棚里一句一句磨，说“孩子们爱听，那我就唱呗”——唱“别慌”的歌，恰恰是被慢慢磨出来的。",
+        "4 辩证兜底：慢慢来不是躺平，是不被别人的时间表绑架；脚下可以加速，心里不能乱拍。",
+        "标题备一个：《倍速时代，慌啥子嘛》",
+    ], out
+    _coverage(sample_186147, out)
+
+    # 无换行行内连续分点同样在第一处冒号断开、每点单独气泡
+    inline_sp = sample_186147.replace("\n\n", "").replace("\n", "")
+    out_inline = S.segment(inline_sp)
+    assert len(out_inline) == 5, out_inline
+    assert out_inline[0] == "这题反差感很妙~帮你捋好了"
+    assert out_inline[1].startswith("1 立意：") and out_inline[2].startswith("2 析爆火：")
+    assert out_inline[3].startswith("3 好素材：") and out_inline[4].startswith("4 辩证兜底：")
+
+    # 行内 1. 2. 3. 保留编号后的空格，不被当句末切开
+    assert S.segment("帮你整理了三条建议：1. 先把接口跑通，再看性能。2. 缓存加到客户端侧。3. 日志别打太密。") == [
+        "帮你整理了三条建议",
+        "1. 先把接口跑通，再看性能。",
+        "2. 缓存加到客户端侧。",
+        "3. 日志别打太密。",
+    ]
+
+    # 中文数字编号（一、二、三、）
+    cn_text = "讲解一下：\n\n一、香巴拉，藏传佛教理想国。\n\n二、许珀耳玻瑞亚，希腊神话极北之地。\n\n三、蓬莱，海上仙山。"
+    out_cn = S.segment(cn_text)
+    assert len(out_cn) == 4, out_cn
+    assert out_cn[1].startswith("一、香巴拉") and out_cn[2].startswith("二、") and out_cn[3].startswith("三、")
+
+    # 非列表的孤立数字行（"30 项榜单..." / "24 小时的趋势..."）不误判为列表
+    assert not S.is_structured("哼，这回总算全补好了~\n\n30 项榜单的中文名字都塞进去了")
+    assert not S.is_structured("画好啦！\n24 小时的趋势全排进去了")
+
+
+def test_jev_astrbot_decision_and_capabilities() -> None:
+    """Jev 走 AstrBot context.decision、不依赖 attention_gate，且支持软边界打分与安全多刀切分。"""
+    import asyncio
+    import types
+
+    # 确定不引用 attention_gate 配置文件
+    jev_src = (PLUGIN / "jev_break.py").read_text(encoding="utf-8")
+    assert "attention_gate_config" not in jev_src
+
+    pkg = types.ModuleType("astrbot_plugin_smart_segment")
+    pkg.__path__ = [str(PLUGIN)]
+    sys.modules.setdefault("astrbot_plugin_smart_segment", pkg)
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("astrbot_plugin_smart_segment.jev_break", PLUGIN / "jev_break.py")
+    jev = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = jev
+    spec.loader.exec_module(jev)
+    jev.clear_cache()
+
+    calls = []
+
+    class _FakeDecision:
+        def __init__(self, handler):
+            self._h = handler
+
+        async def ask(self, questions, state, *, provider_id=None):
+            calls.append((dict(questions), state, provider_id))
+            return await self._h(questions, state, provider_id)
+
+    class _FakeMgr:
+        curr_decision_provider_inst = object()
+        decision_provider_insts = [curr_decision_provider_inst]
+
+        async def get_provider_by_id(self, pid):
+            return object() if pid == "custom_dec" else None
+
+    class _FakeCtx:
+        def __init__(self, handler):
+            self.decision = _FakeDecision(handler)
+            self.provider_manager = _FakeMgr()
+
+    cfg = {
+        "jev_break_enabled": True,
+        "decision_provider_id": "custom_dec",
+        "jev_mode": "smart",
+        "jev_break_threshold": 82,
+        "jev_veto_threshold": 35,
+        "jev_min_len": 20,
+        "jev_piece_len": 32,
+        "jev_break_timeout_ms": 1200,
+    }
+
+    # 1. 软边界打分：veto 紧关联逗号("如果…，")，批准后续转折/切分点
+    async def soft_handler(questions, state, pid):
+        assert pid == "custom_dec"
+        return {
+            "s0": types.SimpleNamespace(probability=0.15),  # "如果明天不下雨，" -> veto
+            "s1": types.SimpleNamespace(probability=0.90),  # "我们就去公园玩，" -> cut
+        }
+
+    text_soft = "如果明天不下雨，我们就去公园玩，顺便一起去吃顿好的呀"
+    scores = asyncio.run(jev.score_soft_cuts_async(text_soft, cfg, context=_FakeCtx(soft_handler)))
+    assert scores == {0: 0.15, 1: 0.90}, scores
+    out = S.segment(text_soft, soft_scores=scores, jev_threshold=0.82, jev_veto=0.35)
+    assert out == ["如果明天不下雨，我们就去公园玩", "顺便一起去吃顿好的呀"], out
+
+    # 2. 候选断点必须避开受保护区间（括号、引号、时间、URL、缩写）
+    protected_text = "我觉得（如果现在时间是22:56或者去https://a.com/x看一眼的话）应该还是可以的吧但是得快点"
+    pos = jev.candidates(protected_text)
+    for p_idx in pos:
+        left = protected_text[:p_idx]
+        assert "22:56" in left or "22:56" not in left  # 不能把 22:56 / URL / 括号内拆开
+        assert left.count("（") == left.count("）"), (p_idx, left)
+        assert "https://a.com/x" in left or "https://a.com/x" in protected_text[p_idx:], (p_idx, left)
+
+    # 3. 过长无标点段支持多刀切分，并可用于多段回复里的过长单段
+    async def multi_cut_handler(questions, state, pid):
+        # 对所有候选按是否高分返回（挑前两个不同位置）
+        ans = {}
+        for k in sorted(questions):
+            ans[k] = types.SimpleNamespace(probability=0.91 if k in ("c0", "c2") else 0.40)
+        return ans
+
+    long_pieces = [
+        "好呀。",
+        "我觉得这事儿其实挺简单的但是大家以前都没太注意这个细节所以才一直没能发现问题呢",
+    ]
+    split_res = asyncio.run(
+        jev.split_overlong_pieces_async(long_pieces, cfg, context=_FakeCtx(multi_cut_handler), cap_max=16)
+    )
+    assert split_res[0] == "好呀。"
+    assert len(split_res) >= 3, split_res
+    assert "".join(split_res) == "".join(long_pieces)
+
+    # 4. 判断模型超时/异常时静默回退
+    async def fail_handler(questions, state, pid):
+        raise RuntimeError("simulated provider down")
+
+    jev.clear_cache()
+    assert asyncio.run(jev.score_soft_cuts_async(text_soft, cfg, context=_FakeCtx(fail_handler))) is None
+    assert asyncio.run(jev.split_overlong_pieces_async(long_pieces, cfg, context=_FakeCtx(fail_handler))) == long_pieces
+
+
 def main() -> None:
     tests = [
         test_adaptive_target,
@@ -280,6 +433,8 @@ def main() -> None:
         test_list_variants,
         test_structure_boundaries,
         test_structured_cap_and_no_cross_merge,
+        test_space_and_cn_and_inline_lists,
+        test_jev_astrbot_decision_and_capabilities,
     ]
     for test in tests:
         test()

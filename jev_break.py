@@ -1,18 +1,29 @@
 # -*- coding: utf-8 -*-
-"""Jev 辅助断句（P1）：一次请求判定整句里的多个候选断点。
+"""Jev 语义辅助分段（V2，走 AstrBot DecisionService）。
 
-为什么做成独立模块：
-- 分段发生在发送前（on_decorating_result），不能让外部服务拖慢每条消息；
-- Jev 接口实测有速率限制（200 次顺序调用后半段全部失败），必须一批问完；
-- 失败/超时必须静默回退到 segmenter 的纯规则切分。
+在纯规则分段之外，通过 AstrBot 的判断模型接口（``context.decision``，支持
+``system_one_decision`` / ``openai_decision``，不再读取其它插件配置）提供两项增强：
 
-用法：
-    pieces = refine(text, base_pieces, cfg)
-其中 cfg 为插件配置（见 _conf_schema.json 的 jev_* 项）。
+1. **聊天软边界语义打分**（``score_soft_cuts_async``）：
+   对含多个 `，；：` 的普通聊天回复，一次请求为各个软边界打分：
+   - 高置信语义切换（``>= jev_break_threshold``）提前独立成条；
+   - 强关联搭配（``<= jev_veto_threshold``，如「虽然…但是」「如果…就」）不主动切断，
+     交给后续更自然的边界再断。
+2. **过长无标点段安全多刀切分**（``split_overlong_pieces_async``）：
+   对规则切完后仍然过长（``>= jev_piece_len``）的纯文本段，先用 ``protect()`` 遮蔽
+   URL/代码/引号/括号/时间/缩写，只在安全位置生成候选断点，一次请求选出自然停顿
+   并允许最多切多刀；失败/超时静默回退规则结果。
+
+约束：
+- 仅走 AstrBot ``context.decision``（或显式配置的 ``jev_break_url`` 兜底），绝不耦合
+  ``attention_gate`` 等其它插件的配置文件；
+- 任何异常/超时均静默回退，不拖慢也不阻断消息发送。
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 import threading
 import time
 import urllib.request
@@ -25,6 +36,20 @@ except Exception:  # pragma: no cover - 单测环境
 
     logger = logging.getLogger(__name__)
 
+try:
+    from astrbot.core.provider.entities import DecisionBooleanQuestion, ProviderType
+
+    DECISION_ENTITIES_AVAILABLE = True
+except Exception:  # pragma: no cover - 单测或旧版本环境
+    DecisionBooleanQuestion = None  # type: ignore[assignment]
+    ProviderType = None  # type: ignore[assignment]
+    DECISION_ENTITIES_AVAILABLE = False
+
+try:
+    from . import segmenter
+except ImportError:  # pragma: no cover - 独立导入兜底
+    import segmenter
+
 MARKERS = "①②③④⑤⑥⑦⑧⑨"
 SOFT_CHARS = "，、；："
 PARTICLE_CHARS = "的了啊吧呢嘛哦呀哈啦诶噢喔呗咯嘞"
@@ -32,14 +57,18 @@ CONJ_WORDS = (
     "然后", "所以", "但是", "而且", "不过", "可是", "因为", "其实", "反正", "只是",
     "还有", "或者", "要是", "于是", "结果", "问题是", "重点是", "就是说", "所以说",
 )
-DEFAULT_URL = "https://tokenrhythm.studio/v1/decision"
 DEFAULT_MODEL = "NeoHorse-Jev-4B"
-MAX_CANDIDATES = 4
-MIN_LEFT = 4
-MIN_RIGHT = 3
+MAX_OVERLONG_CANDIDATES = 4
+MAX_SOFT_CANDIDATES = 6
+MIN_LEFT = 6
+MIN_RIGHT = 5
 CACHE_LIMIT = 256
 
-_cache: dict[str, list[str] | None] = {}
+_PH = "\u0000"
+_PH_RE = re.compile(r"\u0000(\d+)\u0000")
+
+_soft_cache: dict[str, dict[int, float] | None] = {}
+_overlong_cache: dict[str, list[str] | None] = {}
 _cache_lock = threading.Lock()
 
 
@@ -47,178 +76,527 @@ def _clean(text: str) -> str:
     return (text or "").replace("\u200b", "").strip()
 
 
-def candidates(text: str, limit: int = MAX_CANDIDATES) -> list[int]:
-    """规则给出候选断点（相对位置越靠前的语义边界越优先）。"""
+def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
+    if cfg is None:
+        return default
+    try:
+        return cfg.get(key, default)
+    except Exception:
+        return default
+
+
+def _cfg_bool(cfg: Any, key: str, default: bool) -> bool:
+    v = _cfg_get(cfg, key, default)
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() in {"1", "true", "yes", "on"}
+    if isinstance(v, (int, float)):
+        return bool(v)
+    return default
+
+
+def _cfg_int(cfg: Any, key: str, default: int, low: int, high: int) -> int:
+    try:
+        val = int(_cfg_get(cfg, key, default))
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, val))
+
+
+def _cfg_float(cfg: Any, key: str, default: float) -> float:
+    try:
+        return float(_cfg_get(cfg, key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def clear_cache() -> None:
+    """清空内存缓存（供测试或配置变更后使用）。"""
+    with _cache_lock:
+        _soft_cache.clear()
+        _overlong_cache.clear()
+
+
+# ---------------------------------------------------------------- 保护区间感知的候选点
+
+def _placeholder_ranges(masked: str) -> list[tuple[int, int]]:
+    return [(m.start(), m.end()) for m in _PH_RE.finditer(masked)]
+
+
+def _in_placeholder(pos: int, ph_ranges: list[tuple[int, int]]) -> bool:
+    for s, e in ph_ranges:
+        if s < pos < e:
+            return True
+    return False
+
+
+def _candidates_masked(text: str, limit: int = MAX_OVERLONG_CANDIDATES) -> tuple[str, list[str], list[int]]:
+    """在 ``protect(text)`` 后的文本上挑选安全的候选断点（避开 URL/代码/引号/括号/时间）。
+
+    Returns:
+        (masked, spans, masked_positions)
+    """
+    masked, spans = segmenter.protect(text)
+    ph_ranges = _placeholder_ranges(masked)
     scored: list[tuple[float, int]] = []
-    for i in range(MIN_LEFT, len(text) - MIN_RIGHT + 1):
-        left, right = text[:i], text[i:]
-        if not left.strip() or not right.strip():
+    n = len(masked)
+    for i in range(1, n):
+        if _in_placeholder(i, ph_ranges):
+            continue
+        # 跳过占位符本身的边界紧邻前一个字符的内部：i 必须在占位符外部或边界外
+        left_raw = masked[:i]
+        right_raw = masked[i:]
+        if not left_raw.strip() or not right_raw.strip():
+            continue
+        left = segmenter.restore(left_raw, spans)
+        right = segmenter.restore(right_raw, spans)
+        if len(left.strip()) < MIN_LEFT or len(right.strip()) < MIN_RIGHT:
             continue
         score = 0.0
         if left[-1] in SOFT_CHARS:
-            score += 3
-        if left[-1] in PARTICLE_CHARS:
-            score += 2
-        if any(right.startswith(w) for w in CONJ_WORDS):
-            score += 2
-        if len(right) <= 4:
-            score += 1
+            score += 3.0
+        elif left[-1] in PARTICLE_CHARS:
+            score += 2.0
+        if any(right.lstrip().startswith(w) for w in CONJ_WORDS):
+            score += 2.5
         if score <= 0:
             continue
-        scored.append((score, i))
+        # 越靠近中段越优先（避免 6 字切尾巴）
+        mid_bonus = 1.0 - abs(len(left) / max(1, len(text)) - 0.5)
+        scored.append((score + mid_bonus * 0.5, i))
+
     scored.sort(key=lambda item: (-item[0], item[1]))
     picked: list[int] = []
     for _, pos in scored:
-        if all(abs(pos - other) >= 4 for other in picked):
+        # 还原后相邻切点至少隔 5 个真实字符
+        ok = True
+        for other in picked:
+            lo, hi = min(pos, other), max(pos, other)
+            between = segmenter.restore(masked[lo:hi], spans).strip()
+            if len(between) < 5:
+                ok = False
+                break
+        if ok:
             picked.append(pos)
         if len(picked) >= limit:
             break
-    return sorted(picked)
+    return masked, spans, sorted(picked)
 
 
-def _resolver(cfg: Any) -> tuple[str, str, str, float]:
-    """读取 endpoint / model / key / 超时（秒）。缺省时回退到 attention_gate 的配置。"""
-    url = str(cfg.get("jev_break_url") or "").strip()
-    model = str(cfg.get("jev_break_model") or "").strip()
-    key = str(cfg.get("jev_break_api_key") or "").strip()
-    timeout = max(0.3, float(cfg.get("jev_break_timeout_ms") or 1200) / 1000.0)
-    if not url or not key:
+def candidates(text: str, limit: int = MAX_OVERLONG_CANDIDATES) -> list[int]:
+    """兼容旧接口：返回原文安全候选下标列表（避开受保护片段）。"""
+    body = _clean(text)
+    if len(body) < MIN_LEFT + MIN_RIGHT:
+        return []
+    masked, spans, mpos = _candidates_masked(body, limit=limit)
+    out: list[int] = []
+    for pos in mpos:
+        left = segmenter.restore(masked[:pos], spans)
+        out.append(len(left))
+    return out
+
+
+# ---------------------------------------------------------------- AstrBot Decision 调用层
+
+async def _decision_provider_ready(context: Any, provider_id: str) -> bool:
+    """确认 AstrBot 里是否有可用的判断模型 Provider。"""
+    if context is None or getattr(context, "decision", None) is None:
+        return False
+    manager = getattr(context, "provider_manager", None)
+    if manager is None:
+        # 若调用方注入了自定义/桩 context.decision 但未提供 provider_manager，仍放行
+        return True
+    try:
+        if provider_id:
+            prov = await manager.get_provider_by_id(provider_id)
+            return prov is not None
+        if getattr(manager, "curr_decision_provider_inst", None) is not None:
+            return True
+        insts = getattr(manager, "decision_provider_insts", None) or ()
+        return len(insts) > 0
+    except Exception:
+        return False
+
+
+def _make_boolean_question(instructions: str, criteria: dict[str, str]) -> Any:
+    if DECISION_ENTITIES_AVAILABLE and DecisionBooleanQuestion is not None:
+        return DecisionBooleanQuestion(instructions=instructions, criteria=criteria)
+    return {"type": "noul", "instructions": instructions, "criteria": criteria}
+
+
+async def _ask_via_astrbot(
+    context: Any,
+    questions_spec: dict[str, tuple[str, dict[str, str]]],
+    state: str,
+    *,
+    provider_id: str,
+    timeout_s: float,
+) -> dict[str, float]:
+    """通过 AstrBot ``context.decision.ask`` 批量提问。"""
+    service = getattr(context, "decision", None)
+    if service is None:
+        raise RuntimeError("AstrBot context.decision 不可用")
+    payload = {
+        head: _make_boolean_question(instr, crit)
+        for head, (instr, crit) in questions_spec.items()
+    }
+    answers = await asyncio.wait_for(
+        service.ask(payload, state, provider_id=provider_id or None),
+        timeout=timeout_s,
+    )
+    scores: dict[str, float] = {}
+    for head in questions_spec:
+        ans = (answers or {}).get(head)
+        if ans is None:
+            continue
+        prob = getattr(ans, "probability", None)
+        if prob is None and isinstance(ans, dict):
+            prob = ans.get("noul", ans.get("probability"))
         try:
-            from pathlib import Path
-
-            for name in ("astrbot_plugin_attention_gate_config.json",):
-                path = Path(__file__).resolve().parents[2] / "config" / name
-                if path.is_file():
-                    data = json.loads(path.read_text(encoding="utf-8-sig"))
-                    url = url or str(data.get("jev_provider_url") or "")
-                    model = model or str(data.get("model") or "")
-                    key = key or str(data.get("api_key") or "")
-                    break
-        except Exception:  # noqa: BLE001 - 读不到就用默认
-            pass
-    return (url or DEFAULT_URL, model or DEFAULT_MODEL, key, timeout)
+            scores[head] = float(prob)
+        except (TypeError, ValueError):
+            continue
+    return scores
 
 
-def _ask(text: str, cuts: list[int], url: str, model: str, key: str, timeout: float) -> dict[str, float]:
-    state_parts, prev = [], 0
-    for idx, pos in enumerate(cuts):
-        state_parts.append(text[prev:pos])
-        state_parts.append(f" {MARKERS[idx]} ")
-        prev = pos
-    state_parts.append(text[prev:])
-    state = "".join(state_parts)
-    questions = {}
-    for idx in range(len(cuts)):
-        marker = MARKERS[idx]
-        questions[f"c{idx}"] = {
-            "type": "noul",
-            "instructions": (
-                f"文本里有若干用 ①②③ 标出的位置。只判断标号 {marker} 这一处："
-                "把它拆成两条独立聊天消息是否自然。要求：标号前后各自是能独立成句的语义单元，"
-                "且没有把词或固定搭配拆开（如「只|能」「这|个」都不行）。满足判 true，否则 false。"
-                "不要评判其它标号。"
-            ),
-            "criteria": {
-                "true": f"在 {marker} 处断开自然",
-                "false": f"在 {marker} 处断开不自然",
-            },
-        }
-    body = json.dumps({"model": model, "state": state, "questions": questions}, ensure_ascii=False).encode()
+def _ask_via_http(
+    questions_spec: dict[str, tuple[str, dict[str, str]]],
+    state: str,
+    *,
+    url: str,
+    model: str,
+    key: str,
+    timeout_s: float,
+) -> dict[str, float]:
+    """显式配置了外部 jev_break_url 时的兼容兜底（不依赖其它插件）。"""
+    q_body = {
+        head: {"type": "noul", "instructions": instr, "criteria": crit}
+        for head, (instr, crit) in questions_spec.items()
+    }
+    body = json.dumps(
+        {"model": model or DEFAULT_MODEL, "state": state, "questions": q_body},
+        ensure_ascii=False,
+    ).encode("utf-8")
     headers = {"Content-Type": "application/json", "User-Agent": "astrbot-plugin-smart-segment/jev"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    last_error: Exception | None = None
+    last_err: Exception | None = None
     for attempt in range(2):
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode())
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
             answers = (data or {}).get("answers") or {}
             scores: dict[str, float] = {}
-            for idx in range(len(cuts)):
-                item = answers.get(f"c{idx}") or {}
+            for head in questions_spec:
+                item = answers.get(head) or {}
                 try:
-                    scores[MARKERS[idx]] = float(item.get("noul"))
+                    scores[head] = float(item.get("noul"))
                 except (TypeError, ValueError):
                     continue
             return scores
-        except Exception as exc:  # noqa: BLE001 - 统一重试一次
-            last_error = exc
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
             if attempt == 0:
-                time.sleep(0.3)
-    raise RuntimeError(f"jev 调用失败: {last_error}")
+                time.sleep(0.2)
+    raise RuntimeError(f"外部 Jev 请求失败: {last_err}")
 
 
-def _apply(text: str, cut: int) -> list[str]:
-    left, right = text[:cut].rstrip("，、；： "), text[cut:].strip()
-    pieces = [left] if left else []
-    if right:
-        pieces.append(right)
+async def _ask_decision(
+    questions_spec: dict[str, tuple[str, dict[str, str]]],
+    state: str,
+    cfg: Any,
+    *,
+    context: Any = None,
+) -> dict[str, float] | None:
+    """优先走 AstrBot 判断模型；不可用且未配自定义 URL 时返回 None。"""
+    timeout_s = max(0.3, _cfg_int(cfg, "jev_break_timeout_ms", 1200, 300, 10000) / 1000.0)
+    provider_id = str(_cfg_get(cfg, "decision_provider_id", "") or "").strip()
+
+    if await _decision_provider_ready(context, provider_id):
+        try:
+            return await _ask_via_astrbot(
+                context,
+                questions_spec,
+                state,
+                provider_id=provider_id,
+                timeout_s=timeout_s,
+            )
+        except Exception:
+            logger.debug("[SmartSegment] AstrBot 判断模型调用失败，回退规则切分", exc_info=True)
+            return None
+
+    url = str(_cfg_get(cfg, "jev_break_url", "") or "").strip()
+    if not url:
+        return None
+    model = str(_cfg_get(cfg, "jev_break_model", "") or "").strip() or DEFAULT_MODEL
+    key = str(_cfg_get(cfg, "jev_break_api_key", "") or "").strip()
+    try:
+        return await asyncio.to_thread(
+            _ask_via_http,
+            questions_spec,
+            state,
+            url=url,
+            model=model,
+            key=key,
+            timeout_s=timeout_s,
+        )
+    except Exception:
+        logger.debug("[SmartSegment] 外部 Jev 断句不可用，回退规则切分", exc_info=True)
+        return None
+
+
+# ---------------------------------------------------------------- 能力 1：聊天软边界语义打分
+
+def _soft_boundary_state(clauses: list[list[Any]], candidate_indices: list[int]) -> str:
+    parts: list[str] = []
+    mark_map = {idx: MARKERS[k] for k, idx in enumerate(candidate_indices)}
+    for i, (text, _kind) in enumerate(clauses):
+        parts.append(text)
+        if i in mark_map:
+            parts.append(f" {mark_map[i]} ")
+    return "".join(parts)
+
+
+async def score_soft_cuts_async(
+    text: str,
+    cfg: Any,
+    *,
+    context: Any = None,
+) -> dict[int, float] | None:
+    """为普通单行聊天文本里的 `，；：` 候选边界做语义打分。
+
+    Returns:
+        ``{clause_idx: prob}`` 映射；未触发、未启用或异常时返回 ``None``。
+    """
+    if not _cfg_bool(cfg, "jev_break_enabled", False):
+        return None
+    mode = str(_cfg_get(cfg, "jev_mode", "smart") or "smart").strip().lower()
+    if mode != "smart":
+        return None
+    body = _clean(text)
+    min_len = _cfg_int(cfg, "jev_min_len", 20, 10, 120)
+    if not body or "\n" in body or len(body) < min_len or len(body) > 160:
+        return None
+    if segmenter.is_structured(body):
+        return None
+
+    provider_id = str(_cfg_get(cfg, "decision_provider_id", "") or "").strip()
+    cache_key = f"{provider_id}|{body}"
+    with _cache_lock:
+        if cache_key in _soft_cache:
+            return _soft_cache[cache_key]
+
+    masked, spans = segmenter.protect(body)
+    clauses = segmenter._line_clauses(masked, spans)
+    if len(clauses) < 3:
+        # 少于 3 段子句说明最多只有 1 处软停顿，规则已足够清晰
+        return None
+    soft_indices = [
+        i for i in range(len(clauses) - 1)
+        if clauses[i][1] in ("weak", "strong")
+    ]
+    if len(soft_indices) < 2:
+        return None
+    if len(soft_indices) > MAX_SOFT_CANDIDATES:
+        soft_indices = soft_indices[:MAX_SOFT_CANDIDATES]
+
+    state = _soft_boundary_state(clauses, soft_indices)
+    questions_spec: dict[str, tuple[str, dict[str, str]]] = {}
+    for k, _idx in enumerate(soft_indices):
+        marker = MARKERS[k]
+        questions_spec[f"s{k}"] = (
+            (
+                f"下面是一条准备发给群友的聊天回复，标号 ①②… 标出了标点后的候选拆分位置。"
+                f"只判断标号 {marker} 这一处：在这里拆成前后两条独立发送的聊天气泡是否自然？"
+                f"要求：前后各自语意完整、属于自然停顿/补充/话题或视角切换时判 true；"
+                f"若会把「虽然…但是」「如果…就」「因为…所以」「不仅…还」或动宾/修饰短语截断，"
+                f"或拆开后一截像半句话没说完，判 false。不要评判其它标号。"
+            ),
+            {
+                "true": f"在 {marker} 处拆成两条气泡自然",
+                "false": f"在 {marker} 处拆开不自然或截断语义",
+            },
+        )
+
+    raw_scores = await _ask_decision(questions_spec, state, cfg, context=context)
+    if not raw_scores:
+        return None
+
+    mapped: dict[int, float] = {}
+    for k, clause_idx in enumerate(soft_indices):
+        sc = raw_scores.get(f"s{k}")
+        if sc is not None:
+            mapped[clause_idx] = sc
+    if not mapped:
+        return None
+
+    with _cache_lock:
+        if len(_soft_cache) >= CACHE_LIMIT:
+            _soft_cache.clear()
+        _soft_cache[cache_key] = mapped
+
+    if _cfg_bool(cfg, "debug_log", False):
+        summary = ", ".join(f"{MARKERS[k]}={mapped[idx]:.2f}" for k, idx in enumerate(soft_indices) if idx in mapped)
+        logger.info("[SmartSegment] Jev 软边界打分: %s", summary)
+    return mapped
+
+
+# ---------------------------------------------------------------- 能力 2：过长无标点段安全切分
+
+def _apply_masked_cuts(masked: str, spans: list[str], accepted_pos: list[int]) -> list[str]:
+    """按遮蔽下标切分并还原，清理末尾软标点并兜底合并极短片段。"""
+    if not accepted_pos:
+        return [segmenter.restore(masked, spans).strip()]
+    parts: list[str] = []
+    prev = 0
+    for pos in sorted(accepted_pos):
+        seg = segmenter.restore(masked[prev:pos], spans).strip().rstrip("，、；： ")
+        prev = pos
+        if seg:
+            parts.append(seg)
+    tail = segmenter.restore(masked[prev:], spans).strip()
+    if tail:
+        parts.append(tail)
+
     merged: list[str] = []
-    for piece in pieces:
-        if merged and len(piece) < 4:
+    for piece in parts:
+        if merged and len(piece) < 5:
             merged[-1] += piece
         else:
             merged.append(piece)
-    return merged or [text]
+    return merged
 
 
-def refine(text: str, base_pieces: list[str], cfg: Any) -> list[str]:
-    """在规则切分基础上，用 Jev 高置信判定补一刀。
+_URL_RE = re.compile(r"https?://\S+")
 
-    Args:
-        text: 原始回复文本（未切分）。
-        base_pieces: segmenter 已经切好的段（回退用）。
-        cfg: 插件配置对象（支持 .get）。
 
-    Returns:
-        最终分段列表；任何异常都返回 base_pieces。
-    """
-    if not bool(cfg.get("jev_break_enabled", False)):
-        return base_pieces
-    body = _clean(text)
-    if len(body) < 24:
-        return base_pieces
-    threshold = float(cfg.get("jev_break_threshold", 85)) / 100.0
-    cuts = candidates(body)
-    if not cuts:
-        return base_pieces
+def _overlong_eligible(piece: str, min_len: int) -> bool:
+    if not piece or "\n" in piece or len(piece) < min_len:
+        return False
+    if "```" in piece:
+        return False
+    # 去掉 URL 后的可读文字仍达到阈值才切，避免短文配长链接误触发
+    plain = _URL_RE.sub("", piece).strip()
+    return len(plain) >= min_len
 
-    cache_key = f"{int(threshold * 100)}|{body}"
-    with _cache_lock:
-        if cache_key in _cache:
-            cached = _cache[cache_key]
-            return cached or base_pieces
 
-    url, model, key, timeout = _resolver(cfg)
-    try:
-        scores = _ask(body, cuts, url, model, key, timeout)
-    except Exception:
-        logger.debug("[SmartSegment] Jev 断句不可用，回退规则切分", exc_info=True)
-        return base_pieces
+async def split_overlong_pieces_async(
+    pieces: list[str],
+    cfg: Any,
+    *,
+    context: Any = None,
+    cap_max: int = 16,
+) -> list[str]:
+    """对规则分段后依然过长的无换行片段，用 Jev 选出自然停顿（支持多刀）。"""
+    if not pieces or not _cfg_bool(cfg, "jev_break_enabled", False):
+        return pieces
+    min_piece_len = _cfg_int(cfg, "jev_piece_len", 36, 20, 200)
+    threshold = _cfg_int(cfg, "jev_break_threshold", 82, 50, 99) / 100.0
+    provider_id = str(_cfg_get(cfg, "decision_provider_id", "") or "").strip()
 
-    best_marker, best_score = "", 0.0
-    for marker, score in scores.items():
-        if score > best_score:
-            best_marker, best_score = marker, score
-    if not best_marker or best_score < threshold:
+    out: list[str] = []
+    # 最多处理前 2 个过长段，控制单轮延迟
+    asked_count = 0
+    for piece in pieces:
+        if not _overlong_eligible(piece, min_piece_len) or asked_count >= 2 or len(out) >= cap_max:
+            out.append(piece)
+            continue
+
+        body = _clean(piece)
+        cache_key = f"{provider_id}|{int(threshold * 100)}|{body}"
         with _cache_lock:
-            _cache[cache_key] = None
-        return base_pieces
+            cached = _overlong_cache.get(cache_key)
+            has_cache = cache_key in _overlong_cache
+        if has_cache:
+            out.extend(cached if cached else [piece])
+            continue
 
-    pos = cuts[MARKERS.index(best_marker)]
-    result = _apply(body, pos)
-    if len(result) <= 1:
+        masked, spans, mpos = _candidates_masked(body, limit=MAX_OVERLONG_CANDIDATES)
+        if not mpos:
+            out.append(piece)
+            continue
+
+        asked_count += 1
+        state_parts, prev = [], 0
+        for idx, pos in enumerate(mpos):
+            state_parts.append(segmenter.restore(masked[prev:pos], spans))
+            state_parts.append(f" {MARKERS[idx]} ")
+            prev = pos
+        state_parts.append(segmenter.restore(masked[prev:], spans))
+        state = "".join(state_parts)
+
+        questions_spec: dict[str, tuple[str, dict[str, str]]] = {}
+        for idx in range(len(mpos)):
+            marker = MARKERS[idx]
+            questions_spec[f"c{idx}"] = (
+                (
+                    f"文本里有若干用 ①②③ 标出的位置。只判断标号 {marker} 这一处："
+                    f"把它拆成两条独立聊天消息是否自然。要求：标号前后各自是能独立成句的语义单元，"
+                    f"且没有把词或固定搭配拆开（如「只|能」「这|个」都不行）。满足判 true，否则 false。"
+                    f"不要评判其它标号。"
+                ),
+                {
+                    "true": f"在 {marker} 处断开自然",
+                    "false": f"在 {marker} 处断开不自然",
+                },
+            )
+
+        raw_scores = await _ask_decision(questions_spec, state, cfg, context=context)
+        if not raw_scores:
+            out.append(piece)
+            continue
+
+        # 选出所有达到阈值的切点（若数量受 cap_max 限制，优先高分）
+        hits = []
+        for idx, pos in enumerate(mpos):
+            sc = raw_scores.get(f"c{idx}", 0.0)
+            if sc >= threshold:
+                hits.append((sc, pos, MARKERS[idx]))
+        if not hits:
+            with _cache_lock:
+                if len(_overlong_cache) >= CACHE_LIMIT:
+                    _overlong_cache.clear()
+                _overlong_cache[cache_key] = None
+            out.append(piece)
+            continue
+
+        max_new_cuts = max(1, min(3, cap_max - len(out)))
+        if len(hits) > max_new_cuts:
+            hits.sort(key=lambda x: -x[0])
+            hits = hits[:max_new_cuts]
+        accepted_pos = sorted(pos for _, pos, _ in hits)
+        split_result = _apply_masked_cuts(masked, spans, accepted_pos)
+        if len(split_result) <= 1:
+            out.append(piece)
+            continue
+
+        with _cache_lock:
+            if len(_overlong_cache) >= CACHE_LIMIT:
+                _overlong_cache.clear()
+            _overlong_cache[cache_key] = split_result
+
+        if _cfg_bool(cfg, "debug_log", False):
+            logger.info(
+                "[SmartSegment] Jev 过长段切分 %s -> %s",
+                ", ".join(f"{mk}={sc:.2f}" for sc, _, mk in hits),
+                [s[:20] for s in split_result],
+            )
+        out.extend(split_result)
+
+    return out
+
+
+# 兼容旧调用名的同步封装
+def refine(text: str, base_pieces: list[str], cfg: Any) -> list[str]:
+    """仅保留兼容；主流程请用 ``score_soft_cuts_async`` 与 ``split_overlong_pieces_async``。"""
+    if not _cfg_bool(cfg, "jev_break_enabled", False):
         return base_pieces
-    with _cache_lock:
-        if len(_cache) >= CACHE_LIMIT:
-            _cache.clear()
-        _cache[cache_key] = result
-    if bool(cfg.get("debug_log", False)):
-        logger.info(
-            "[SmartSegment] Jev 断句 score=%.2f @%s -> %s",
-            best_score,
-            best_marker,
-            [piece[:20] for piece in result],
-        )
-    return result
+    url = str(_cfg_get(cfg, "jev_break_url", "") or "").strip()
+    if not url:
+        return base_pieces
+    try:
+        return asyncio.run(split_overlong_pieces_async(base_pieces, cfg, context=None))
+    except Exception:
+        return base_pieces

@@ -96,39 +96,73 @@
     "default": false
   },
   "jev_break_enabled": {
-    "description": "用 Jev 辅助断句（实验）",
+    "description": "启用 Jev 语义辅助分段",
     "type": "bool",
-    "hint": "规则切不动、但文本偏长时，调用 Jev 从几个候选位置里挑一处最自然的断开。失败或超时会自动回退到纯规则分段，不影响发送。",
+    "hint": "直接调用 AstrBot「提供商 → 判断模型」（context.decision），不再依赖 attention_gate 配置。开启后可在聊天软边界（，；：）打分避开强关联断点，并对过长无标点段补刀；不可用或超时自动回退纯规则。",
     "default": false
+  },
+  "decision_provider_id": {
+    "description": "AstrBot 判断模型 Provider ID",
+    "type": "string",
+    "hint": "填写 AstrBot「提供商 → 判断模型」中已启用 Provider 的 ID（例如 attention_gate_decision）；留空自动使用 AstrBot 当前默认判断模型。",
+    "default": ""
+  },
+  "jev_mode": {
+    "description": "Jev 辅助模式",
+    "type": "string",
+    "options": [
+      "smart",
+      "overlong_only"
+    ],
+    "hint": "smart：聊天软边界（，；：）语义打分 + 过长无标点段切分；overlong_only：仅切分规则切不动的过长无标点段。",
+    "default": "smart"
   },
   "jev_break_threshold": {
     "description": "Jev 断句置信阈值（%）",
     "type": "int",
-    "hint": "只接受置信度不低于该值的断点。0.9 阈值实测 precision 88%/recall 25%，默认 85 折中；调低更容易断，但误切会增加。",
-    "default": 85
+    "hint": "概率不低于该值的候选断点会被直接采用（高分提前断、过长段补刀）。默认 82。",
+    "default": 82
+  },
+  "jev_veto_threshold": {
+    "description": "Jev 强关联否决阈值（%）",
+    "type": "int",
+    "hint": "smart 模式下，概率不高于该值的逗号/分号（如「虽然…但是」「如果…就」）视为强关联，规则不主动切断（除非单段超上限）。默认 35。",
+    "default": 35
+  },
+  "jev_min_len": {
+    "description": "Jev 聊天软边界触发最小字数",
+    "type": "int",
+    "hint": "单行普通聊天达到该字数且含 ≥2 个软停顿（，；：）时才调用 Jev 打分，过短消息直接零延迟走规则。默认 20。",
+    "default": 20
+  },
+  "jev_piece_len": {
+    "description": "Jev 过长无标点段触发字数",
+    "type": "int",
+    "hint": "规则切完后，若有非结构化纯文本段（不含 URL 部分）仍不短于该字数，则调用 Jev 切分（支持多刀）。默认 36。",
+    "default": 36
   },
   "jev_break_timeout_ms": {
-    "description": "Jev 断句超时（毫秒）",
+    "description": "Jev 请求超时（毫秒）",
     "type": "int",
-    "hint": "超过就放弃等待、按规则结果发送，避免拖慢回复。",
+    "hint": "超过就放弃等待并按纯规则发送，避免拖慢回复。默认 1200。",
     "default": 1200
   },
   "jev_break_url": {
-    "description": "Jev 服务地址",
+    "description": "外部 Jev 服务地址（可选兜底）",
     "type": "string",
-    "hint": "留空则自动复用 attention_gate 插件里配置的 Jev 地址。",
+    "hint": "仅当 AstrBot 未配置判断模型 Provider 时才使用此自定义地址；一般留空。",
     "default": ""
   },
   "jev_break_model": {
-    "description": "Jev 模型名",
+    "description": "外部 Jev 模型名（可选兜底）",
     "type": "string",
-    "hint": "留空则自动复用 attention_gate 的模型名。",
+    "hint": "仅外部兜底地址使用；一般留空。",
     "default": ""
   },
   "jev_break_api_key": {
-    "description": "Jev API Key",
+    "description": "外部 Jev API Key（可选兜底）",
     "type": "string",
-    "hint": "留空则自动复用 attention_gate 的 Key。",
+    "hint": "仅外部兜底地址使用；一般留空。",
     "default": ""
   }
 }

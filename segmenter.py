@@ -36,7 +36,7 @@ from __future__ import annotations
 import math
 import re
 
-ENGINE_VERSION = "v6.1-adaptive-20261215"
+ENGINE_VERSION = "v6.2-adaptive-20261215"
 
 # ---------------------------------------------------------------- 受保护片段
 
@@ -170,9 +170,125 @@ INTERJECTION_RE = re.compile(r"^[唔嗯啊诶唉哦哈咦呵哎额呃噢喔嘿�
 _STRUCT_LIST_LINE_RE = re.compile(
     r"^[ \t]*(?:\d{1,2}[.、)）](?!\d)[ \t]*|[（(]\d{1,2}[)）][ \t]*|[-*•](?:[ \t]+|(?=[^\d\s])))"
 )
+# 空格编号（如 "1 立意：..."、"2 析爆火：..."）：仅当全文形成 1, 2, ... 序列时才算列表项，
+# 避免把 "30 项榜单..." / "24 小时的趋势..." 误判为分点。
+_SPACE_LIST_LINE_RE = re.compile(r"^[ \t]*(\d{1,2})[ \t]+[^\d\s]")
+# 中文数字编号（如 "一、香巴拉..." / "（一）..."）：同样需成对/序列出现才算。
+_CN_LIST_LINE_RE = re.compile(
+    r"^[ \t]*(?:([一二三四五六七八九十]{1,2})[、.．)）]|[（(]([一二三四五六七八九十]{1,2})[)）])[ \t]*"
+)
+# 行内连续编号（模型在冒号或句末后未换行直接写 "：1 立意：... 2 析爆火：..." / "：1. ... 2. ..."）
+_INLINE_DOT_SEQ_RE = re.compile(
+    r"([：:。！？；;][ \t]*)(?<!\d)([1-9]\d?)(?=[.、)）](?!\d)[ \t]*[^\s\d。！？；;])"
+)
+_INLINE_SP_SEQ_RE = re.compile(
+    r"([：:。！？；;][ \t]*)(?<!\d)([1-9]\d?)(?=[ \t]+[^\d\s\u0000，。！？；;：:]{1,12}[：:])"
+)
 _HEADING_RE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+\S")
 _TABLE_RE = re.compile(r"(?m)^[ \t]*\|.*\|[ \t]*$")
 _BLANK_RE = re.compile(r"\n[ \t]*\n+")
+
+
+def _valid_space_list_nums(lines):
+    """返回行首空格编号里构成 1, 2, ... 序列的编号集合。"""
+    nums = []
+    for ln in lines:
+        m = _SPACE_LIST_LINE_RE.match(ln)
+        if m:
+            nums.append(int(m.group(1)))
+    if len(nums) >= 2 and 1 in nums and 2 in nums:
+        seq = set()
+        expect = 1
+        for n in nums:
+            if n == expect:
+                seq.add(n)
+                expect += 1
+        if len(seq) >= 2:
+            return seq
+    return set()
+
+
+def _has_cn_list(lines):
+    """是否含成对出现的中文编号项（一、二、...）。"""
+    hits = []
+    for ln in lines:
+        m = _CN_LIST_LINE_RE.match(ln)
+        if m:
+            hits.append(m.group(1) or m.group(2))
+    return len(hits) >= 2 and "一" in hits
+
+
+def _is_list_line(plain_line, valid_space_nums, cn_list_active):
+    if _STRUCT_LIST_LINE_RE.match(plain_line):
+        return True
+    if valid_space_nums:
+        m = _SPACE_LIST_LINE_RE.match(plain_line)
+        if m and int(m.group(1)) in valid_space_nums:
+            return True
+    if cn_list_active and _CN_LIST_LINE_RE.match(plain_line):
+        return True
+    return False
+
+
+def _normalize_inline_lists(masked, spans):
+    """把行内紧跟在冒号/句末后的连续分点（：1 xxx：... 2 xxx：... / ：1. ... 2. ...）拆出换行。
+
+    只在保护占位符还原后仍非已有列表、且确认为 1..2 连续编号时插入换行；
+    不触碰保护片段内部（URL/代码/引号/括号/时间等已遮蔽）。
+    """
+    if "\n" in masked and is_structured(restore(masked, spans)):
+        return masked
+
+    def _split_inline_with(pattern):
+        # 收集每个非空行里的候选起点
+        lines = masked.split("\n")
+        out_lines = []
+        changed = False
+        for ln in lines:
+            matches = list(pattern.finditer(ln))
+            nums = [int(m.group(2)) for m in matches]
+            # 允许 1 已经在行首、行内从 2 开始，或行内有 1 和 2
+            line_starts_1 = bool(
+                re.match(r"^[ \t]*(?:\u0000\d+\u0000|1(?:[.、)）]|\s+[^\d\s]{1,12}[：:]))", ln)
+            )
+            valid = (1 in nums and 2 in nums) or (line_starts_1 and 2 in nums)
+            if not valid:
+                out_lines.append(ln)
+                continue
+            # 确认严格递增序列
+            expect = 2 if (line_starts_1 and 1 not in nums) else 1
+            cut_offsets = []
+            for m in matches:
+                val = int(m.group(2))
+                if val == expect:
+                    cut_offsets.append(m.start(2))
+                    expect += 1
+            if not cut_offsets or (len(cut_offsets) < 2 and not line_starts_1):
+                out_lines.append(ln)
+                continue
+            parts, prev = [], 0
+            for pos in cut_offsets:
+                seg = ln[prev:pos].rstrip()
+                if seg:
+                    parts.append(seg)
+                prev = pos
+            if ln[prev:].strip():
+                parts.append(ln[prev:])
+            out_lines.extend(parts)
+            changed = True
+        return "\n".join(out_lines) if changed else masked
+
+    out = _split_inline_with(_INLINE_SP_SEQ_RE)
+    if out == masked:
+        out = _split_inline_with(_INLINE_DOT_SEQ_RE)
+    if out != masked:
+        list_pat = next((pat for name, pat in PROTECT_PATTERNS if name == "list_marker"), None)
+        if list_pat is not None:
+            def _mask_new_lm(m):
+                spans.append(m.group(0))
+                return f"{_PH}{len(spans) - 1}{_PH}"
+            out = list_pat.sub(_mask_new_lm, out)
+    return out
 
 
 def _ends_with_sentence(text):
@@ -258,10 +374,29 @@ def target_for(total, *, ratio=0.40, target_min=8, target_max=90):
 
 
 def is_structured(text):
-    """是否带问答/阐述类结构：列表项 / 标题 / 表格 / 代码块。"""
+    """是否带问答/阐述类结构：列表项 / 空格编号序列 / 中文编号序列 / 标题 / 表格 / 代码块。"""
     if "```" in text or _HEADING_RE.search(text) or _TABLE_RE.search(text):
         return True
-    return any(_STRUCT_LIST_LINE_RE.match(line) for line in text.split("\n"))
+    lines = text.split("\n")
+    if any(_STRUCT_LIST_LINE_RE.match(line) for line in lines):
+        return True
+    if _valid_space_list_nums(lines) or _has_cn_list(lines):
+        return True
+    return False
+
+
+def is_structured_text(text):
+    """含行内分点归一化的结构判断（用于主插件决定是否跳过纯聊天 Jev 补刀）。"""
+    stripped = str(text or "").strip().replace("\r\n", "\n").replace("\r", "\n")
+    if not stripped:
+        return False
+    if is_structured(stripped):
+        return True
+    masked, spans = protect(stripped)
+    normed = _normalize_inline_lists(masked, spans)
+    if normed == masked:
+        return False
+    return is_structured(restore(normed, spans))
 
 
 def _split_by_cuts(masked, spans):
@@ -355,6 +490,10 @@ def _structure_units(masked_text, spans=None):
     def restored(line):
         return restore(line, spans) if spans is not None else line
 
+    all_plain_lines = [restored(ln) for ln in masked_text.split("\n") if ln.strip()]
+    valid_space_nums = _valid_space_list_nums(all_plain_lines)
+    cn_list_active = _has_cn_list(all_plain_lines)
+
     blocks = re.split(r"\n[ \t]*\n+", masked_text.strip())
     units = []
     for block in blocks:
@@ -363,7 +502,7 @@ def _structure_units(masked_text, spans=None):
             if not line.strip():
                 continue
             plain = restored(line)
-            is_list = bool(_STRUCT_LIST_LINE_RE.match(plain))
+            is_list = _is_list_line(plain, valid_space_nums, cn_list_active)
             is_table = bool(_TABLE_RE.match(plain))
             is_heading = bool(_HEADING_RE.match(plain))
             if (is_list or is_table or is_heading) and cur:
@@ -389,32 +528,54 @@ def _merge_pair(a, b):
     return a + "，" + b
 
 
-def _pack_line_items(items, *, target, max_len, sentence_flush):
+def _pack_line_items(
+    items,
+    *,
+    target,
+    max_len,
+    sentence_flush,
+    structured=False,
+    soft_scores=None,
+    jev_threshold=0.82,
+    jev_veto=0.35,
+):
     """同一行/unit 内的子句打包成 raw bubbles（保留原始标点，末尾统一清理）。
 
-    V6.1 规则（按"语义边界强度"分级）：
-
-    - **硬句末**（`。！？!?` / 英文句点）：直接成条，不再与下一句合并。句末标点本身
-      就是一句话的语义段落边界（8 字的「搭着用最顺手呀。」也应独立成条）；
-    - **强分隔**（`；：`）与**软句末**（`~ ～ … —`）：缓冲达到 ``sentence_flush``
-      （或起首语气省略号 `唔……`）就独立成条，否则并入后文继续凑段长；
-    - **逗号**（`，`）：只用于凑段长——缓冲达到 ``target`` 才封口，再拼会超过
-      ``max_len`` 也封口；如果下一条子句以 ``；：`` 结尾且合起来不超 ``max_len``，
-      优先让它把当前语义单元补完再断，不会在逗号处把并列语义提前切断。
+    - **普通聊天**（``structured=False``）：
+      - 硬句末（`。！？!?`/句点）直接成条；
+      - 强语义点（`；：`）与软收尾（`~ … —`）达到 ``sentence_flush`` 成条；
+      - 逗号（`，`）用于凑段长（达到 ``target`` 或超 ``max_len`` 封口）；下一条以
+        ``；：`` 结尾且合起来不超 ``max_len`` 时优先补完当前语义单元再断；
+      - 若传入 ``soft_scores``（Jev 语义边界概率，按子句下标映射），高分边界
+        （``>= jev_threshold``）提前成条，低分强关联（``<= jev_veto``）不主动切断。
+    - **结构化单元**（``structured=True``，如一条列表项）：
+      一个分点本身就是完整语义单元，不因内部小句号把短点拆碎；只有单元内累计达到
+      ``structured_flush = max(sentence_flush, round(target * 0.65))``（或超过 ``target`` /
+      ``max_len``）时才在句末/分号处拆分。
     """
+    structured_flush = max(sentence_flush, int(round(target * 0.60)))
     bubbles, buf = [], ""
     prev_kind = ""
-    for text, kind in items:
+    prev_idx = -1
+    for idx, (text, kind) in enumerate(items):
         if not buf:
             buf = text
         else:
             blen = len(buf.rstrip())
             clen = len(text)
-            if prev_kind in ("soft", "strong"):
-                # 上一段是短尾（未达 sentence_flush 才没独立），继续凑；超限才断
+            sc = soft_scores.get(prev_idx) if (not structured and soft_scores) else None
+            if prev_kind in ("soft", "strong") or (structured and prev_kind == "hard"):
                 flush = blen >= target or blen + clen > max_len
+            elif sc is not None and prev_kind in ("weak", "strong"):
+                if sc >= jev_threshold and blen >= 5:
+                    flush = True
+                elif sc <= jev_veto and blen + clen <= max_len:
+                    flush = False
+                elif kind == "strong" and blen + clen <= max_len:
+                    flush = False
+                else:
+                    flush = blen >= target or blen + clen > max_len
             elif kind == "strong" and blen + clen <= max_len:
-                # 下一条子句以 ；： 结束：让它补完当前语义单元，不在逗号处提前断
                 flush = False
             else:
                 flush = blen >= target or blen + clen > max_len
@@ -424,16 +585,33 @@ def _pack_line_items(items, *, target, max_len, sentence_flush):
             else:
                 buf += text
         prev_kind = kind
-        if kind == "hard" and buf:
-            bubbles.append(buf)
-            buf = ""
-            prev_kind = ""
-        elif kind in ("soft", "strong") and buf:
-            tail = buf.rstrip()
-            if len(tail) >= sentence_flush or _INTERJECTION_ELLIPSIS_RE.match(tail.strip()):
+        prev_idx = idx
+        if not structured:
+            if kind == "hard" and buf:
                 bubbles.append(buf)
                 buf = ""
                 prev_kind = ""
+            elif kind in ("soft", "strong") and buf:
+                tail = buf.rstrip()
+                sc_cur = soft_scores.get(idx) if soft_scores else None
+                if sc_cur is not None and kind == "strong":
+                    if sc_cur <= jev_veto:
+                        continue
+                    if (sc_cur >= jev_threshold and len(tail) >= 5) or len(tail) >= sentence_flush:
+                        bubbles.append(buf)
+                        buf = ""
+                        prev_kind = ""
+                elif len(tail) >= sentence_flush or _INTERJECTION_ELLIPSIS_RE.match(tail.strip()):
+                    bubbles.append(buf)
+                    buf = ""
+                    prev_kind = ""
+        else:
+            if kind in ("hard", "soft", "strong") and buf:
+                tail = buf.rstrip()
+                if len(tail) >= structured_flush:
+                    bubbles.append(buf)
+                    buf = ""
+                    prev_kind = ""
     if buf.strip():
         bubbles.append(buf)
     return bubbles
@@ -463,6 +641,9 @@ def segment(
     cap_min=3,
     cap_max=16,
     structured_enabled=True,
+    soft_scores=None,
+    jev_threshold=0.82,
+    jev_veto=0.35,
 ):
     """把一段回复切成若干条消息。
 
@@ -472,10 +653,13 @@ def segment(
         target_min: 目标段长下限（字）。
         target_max: 目标段长上限（字）。
         max_ratio: 单段硬上限系数（max_len = max(32, 目标 × max_ratio)）。
-        sentence_ratio: 句末独立成条的阈值系数（限 5~24 字）。
+        sentence_ratio: 强语义点/软收尾成条阈值系数（限 5~24 字）。
         cap_min: 短回复保底段数上限（默认 3）。
         cap_max: 长回复/结构化回复最多段数（默认 16）。
         structured_enabled: 是否启用结构感知（列表/标题/表格/代码块边界）。
+        soft_scores: 可选的 Jev 软边界打分字典（单行聊天按子句下标 ``{idx: prob}``）。
+        jev_threshold: Jev 高置信直接成条阈值（0~1）。
+        jev_veto: Jev 强关联禁止切断阈值（0~1）。
 
     Returns:
         分段列表；空输入返回空列表。
@@ -490,7 +674,11 @@ def segment(
     sentence_flush = int(_clamp(round(target * sentence_ratio), 5, 24))
 
     masked, spans = protect(stripped)
-    structured = bool(structured_enabled) and is_structured(stripped)
+    if structured_enabled:
+        masked = _normalize_inline_lists(masked, spans)
+        structured = is_structured(restore(masked, spans))
+    else:
+        structured = False
 
     items = []  # (raw_bubble, group_id)
 
@@ -500,7 +688,11 @@ def segment(
             if not clauses:
                 continue
             for bubble in _pack_line_items(
-                clauses, target=target, max_len=max_len, sentence_flush=sentence_flush
+                clauses,
+                target=target,
+                max_len=max_len,
+                sentence_flush=sentence_flush,
+                structured=True,
             ):
                 items.append((bubble, gi))
         # 结构边界不跨 unit 合并；只有 unit 数本身超过上限时才跨 unit
@@ -512,8 +704,16 @@ def segment(
             clauses = _line_clauses(line, spans)
             if not clauses:
                 continue
+            line_scores = soft_scores if (soft_scores and len(lines) == 1) else None
             for bubble in _pack_line_items(
-                clauses, target=target, max_len=max_len, sentence_flush=sentence_flush
+                clauses,
+                target=target,
+                max_len=max_len,
+                sentence_flush=sentence_flush,
+                structured=False,
+                soft_scores=line_scores,
+                jev_threshold=jev_threshold,
+                jev_veto=jev_veto,
             ):
                 items.append((bubble, gi))
         limit = int(_clamp(math.ceil(total / max(1, target * 0.9)), cap_min, cap_max))
@@ -536,6 +736,7 @@ __all__ = [
     "SENT_TAIL",
     "find_cuts",
     "is_structured",
+    "is_structured_text",
     "protect",
     "restore",
     "segment",

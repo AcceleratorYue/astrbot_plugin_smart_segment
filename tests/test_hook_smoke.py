@@ -125,7 +125,32 @@ sys.modules[spec.name] = main
 spec.loader.exec_module(main)
 
 
+class _FakeDecision:
+    async def ask(self, questions, state, *, provider_id=None):
+        import types
+        # 桩逻辑：遇到 s0("如果…，") 否决、s1 放行；过长段 c0 放行
+        out = {}
+        for k in questions:
+            if k == "s0":
+                out[k] = types.SimpleNamespace(probability=0.15)
+            elif k == "s1":
+                out[k] = types.SimpleNamespace(probability=0.90)
+            elif k == "c0":
+                out[k] = types.SimpleNamespace(probability=0.90)
+            else:
+                out[k] = types.SimpleNamespace(probability=0.50)
+        return out
+
+
+class _FakeMgr:
+    curr_decision_provider_inst = object()
+    decision_provider_insts = [curr_decision_provider_inst]
+
+
 class _FakeCtx:
+    decision = _FakeDecision()
+    provider_manager = _FakeMgr()
+
     def get_config(self, umo=None):
         return {
             "platform_settings": {
@@ -177,7 +202,9 @@ CONFIG = {
     "skip_if_over_chars": 0,
     "warn_on_builtin_regex": True,
     "debug_log": True,
-    "jev_break_enabled": False,
+    "jev_break_enabled": True,
+    "decision_provider_id": "",
+    "jev_mode": "smart",
 }
 
 plugin = main.SmartSegmentPlugin(_FakeCtx(), CONFIG)
@@ -206,6 +233,9 @@ def main_test() -> None:
         ("今天去超市买了好多东西，累死了，你呢", 2),
         ("樱花跟粉金色带铺得挺热闹，比赞那只手还挺有喜感的~", 2),
         ("被夹了吧\n我家那条也这德行", 2),
+        ("如果明天不下雨，我们就去公园玩，顺便一起去吃顿好的呀", 2),
+        ("我觉得这事儿其实挺简单的但是大家以前都没太注意这个细节所以才一直没发现问题呢", 2),
+        ("这题反差感很妙~帮你捋好了：\n\n1 立意：倍速能快进视频，快进不了成长。会开倍速是本事，会关倍速才是定力。\n2 析爆火：正因人人被催着跑，一句方言“慌啥子嘛”才成了千万人的减压阀——爆火本身，就是时代之“慌”的回声。\n3 好素材：AI翻唱出圈后，赵本山自己买下版权，录音棚里一句一句磨，说“孩子们爱听，那我就唱呗”——唱“别慌”的歌，恰恰是被慢慢磨出来的。\n4 辩证兜底：慢慢来不是躺平，是不被别人的时间表绑架；脚下可以加速，心里不能乱拍。\n\n标题备一个：《倍速时代，慌啥子嘛》", 6),
         ("搭着用最顺手呀。grep 认死字面，查准符号和报错又快又稳，只是换个说法就瞎；向量能按意思先摸到大概位置，可代码一改索引容易旧，抠精确名字也不如它靠谱。", 3),
         (VRC_LIST, 8),
     ]
