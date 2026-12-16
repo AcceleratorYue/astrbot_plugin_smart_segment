@@ -246,6 +246,7 @@ def main_test() -> None:
     # debug_log 生效、链路日志可见
     assert any("分段 2 条" in x for x in _logs), _logs[-5:]
     assert any("内置分段正则已是直通式" in x for x in _logs), _logs[-5:]
+
     print("ALL_OK (hook smoke)")
 
 

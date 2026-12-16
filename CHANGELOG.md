@@ -2,6 +2,11 @@
 
 本插件遵循 [语义化版本](https://semver.org/lang/zh-CN/)。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## 0.2.3 (2026-12-17)
+
+- 适配 AstrBot 4.30.5 官方插件间服务（`context.service`）：在 `initialize()` 发布 `smart-segment` 服务（`segment_text`）及类型存根；
+- `_conf_schema.json` 为 `decision_provider_id` 增加 `select_provider_decision` 下拉选择器。
+
 ## 0.2.2 (2026-12-16)
 
 **分点分段修复 + Jev 接入 AstrBot 判断模型接口 + 语义辅助增强**。

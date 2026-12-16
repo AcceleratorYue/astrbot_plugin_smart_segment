@@ -105,7 +105,8 @@
     "description": "AstrBot 判断模型 Provider ID",
     "type": "string",
     "hint": "填写 AstrBot「提供商 → 判断模型」中已启用 Provider 的 ID（例如 attention_gate_decision）；留空自动使用 AstrBot 当前默认判断模型。",
-    "default": ""
+    "default": "",
+    "_special": "select_provider_decision"
   },
   "jev_mode": {
     "description": "Jev 辅助模式",

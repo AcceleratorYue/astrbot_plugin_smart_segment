@@ -29,12 +29,30 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star
+
+try:
+    from .service_compat import provide_services
+    from .service_protocol import SmartSegmentService
+except ImportError:  # pragma: no cover
+    from service_compat import provide_services  # type: ignore[no-redef]
+    from service_protocol import SmartSegmentService  # type: ignore[no-redef]
+
+
+class _SmartSegmentServiceImpl:
+    def __init__(self, plugin: "SmartSegmentPlugin") -> None:
+        self._plugin = plugin
+
+    async def segment_text(self, text: str, *, use_jev: bool = False) -> list[str]:
+        if use_jev:
+            pieces, _used = await self._plugin._segment_with_jev(str(text or ""))
+            return list(pieces)
+        return list(segment(str(text or ""), **self._plugin._segment_kwargs()))
 from astrbot.core.star.filter.command import GreedyStr
 
 from . import jev_break
 from .segmenter import ENGINE_VERSION, is_structured_text, segment
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 LOG = "[SmartSegment]"
 
 # 高优先级的插件先跑。本插件要处理"最终真的会被发出去"的文本，所以排在
@@ -58,6 +76,10 @@ class SmartSegmentPlugin(Star):
         self._config = config
         self._warned_builtin = False
         logger.info(f"{LOG} 插件 v{VERSION} 已加载（引擎 {ENGINE_VERSION}）")
+
+    async def initialize(self) -> None:
+        """发布 smart-segment 官方插件间服务。"""
+        provide_services(self.context, (SmartSegmentService, _SmartSegmentServiceImpl(self)))
 
     # ------------------------------------------------------------ 配置读取
 

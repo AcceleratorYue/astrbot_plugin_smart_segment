@@ -421,6 +421,40 @@ def test_jev_astrbot_decision_and_capabilities() -> None:
     assert asyncio.run(jev.split_overlong_pieces_async(long_pieces, cfg, context=_FakeCtx(fail_handler))) == long_pieces
 
 
+def test_smart_segment_service() -> None:
+    import asyncio
+    import types
+    from astrbot.core.star.plugin_service import PluginServiceRegistry
+    from astrbot.core.star.star import StarMetadata
+    from astrbot.core.utils.plugin_scope import plugin_scope
+    import importlib.util
+
+    pkg = types.ModuleType("astrbot_plugin_smart_segment")
+    pkg.__path__ = [str(PLUGIN)]
+    sys.modules["astrbot_plugin_smart_segment"] = pkg
+    spec = importlib.util.spec_from_file_location("astrbot_plugin_smart_segment.main", PLUGIN / "main.py")
+    main_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = main_mod
+    spec.loader.exec_module(main_mod)
+
+    reg = PluginServiceRegistry()
+    meta = StarMetadata(author="AcceleratorYue", name="astrbot_plugin_smart_segment", version=main_mod.VERSION)
+
+    class FakeCtx:
+        service = reg
+        def get_config(self, umo=None): return {}
+
+    async def _run():
+        plugin = main_mod.SmartSegmentPlugin(FakeCtx(), {"enable": True})
+        with plugin_scope(meta.plugin_id), reg._lifecycle(meta):
+            await plugin.initialize()
+        h = await reg.require("acceleratoryue/astrbot_plugin_smart_segment", "smart-segment", timeout=0)
+        res = await h.segment_text("今天去超市买了好多东西，累死了，你呢")
+        assert res == ["今天去超市买了好多东西", "累死了，你呢"], res
+
+    asyncio.run(_run())
+
+
 def main() -> None:
     tests = [
         test_adaptive_target,
@@ -435,6 +469,7 @@ def main() -> None:
         test_structured_cap_and_no_cross_merge,
         test_space_and_cn_and_inline_lists,
         test_jev_astrbot_decision_and_capabilities,
+        test_smart_segment_service,
     ]
     for test in tests:
         test()
