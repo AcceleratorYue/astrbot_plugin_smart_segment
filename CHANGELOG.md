@@ -2,6 +2,25 @@
 
 本插件遵循 [语义化版本](https://semver.org/lang/zh-CN/)。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## 0.3.0 (2026-12-24)
+
+**新增「拟人打字发送间隔」（TypingPacer）：把逐段间隔交给真人打字模型，替代内置偏快的 `log` 对数间隔。**
+
+- **新模块 `typing_pacer.py`**：在插件 `initialize()` 中类级安全包装 AstrBot 内置 `RespondStage` 的 `process` 与 `_calc_comp_interval`，`terminate()` 完整还原，**不修改 AstrBot 核心文件、不新增核心补丁**；热重载不会叠加包装。
+- **真人实测标定**：基于本机 LivingArchive 中剔除 Bot 后的 **21,082 段真人连续发言串（23,185 对纯文本相邻气泡）** 统计标定——真人 6–10 字相邻气泡中位间隔约 7.75s、16–25 字约 15.63s，而内置 `log_base=2.8` 只给 2.5s / 3.2s。
+- **节奏公式**：`T = T_think + L_eff / v_type + T_tail`（构思底盘三角分布 + 等效字数线性打字 + 少量走神长尾，超 25 字部分给连贯打字折扣，上下限保护）。
+  - 第 1 条气泡默认仅 **0.2~0.8s 微顿**（模型生成阶段已充当思考延迟，不再重复等待）。
+  - 等效字数区分中英文：中文/表情按 1.0、英文数字按 0.45、标点按 0.55 折算，链接和英文句子不会虚增打字时长。
+- **三档速度预设随时切换**（`typing_speed_profile`）：
+  - `relaxed`（默认，松弛摸鱼）：基础 188 字/分，9 字气泡均值约 6.4s、25 字约 11.5s；
+  - `standard`（标准拟人）：基础 275 字/分，9 字约 4.1s、25 字约 7.7s；
+  - `focused`（专注打字）：基础 330 字/分，9 字约 3.2s、25 字约 6.3s；
+  - 另支持 `typing_custom_cpm` 自定义字/分钟、`typing_max_interval` 自定义单段上限。
+- **`inner_habitat` 作息联动**（`typing_habitat_sync`，默认开启）：直接读取事件上的 `_habitat_biorhythm_phase`（深睡 ×0.76、睡前 ×0.84、夜间低电量 ×0.86、刚醒 ×0.88、午后 ×0.92、晨间 ×1.08、晚间 ×1.05）与 `_habitat_is_emergency_or_task`（紧急任务 ×1.28 压过困倦限速），零额外模型调用。
+- **非文本组件分开给间隔**：图片/表情包默认 `2.5~4.8s`（挑表情）、QQ 小表情 `0.8~1.6s`、语音 `0.5~1.2s`（已合成好直接发）、其他组件 `2.0~4.0s`。
+- **并发与回退保护**：使用 `ContextVar` 隔离每个回复的气泡序号（多群并发不串台）；仅在核心 `is_seg_reply_required` 为 True 且 `typing_interval_enabled=True` 时介入，关闭开关或停用插件立即恢复官方内置间隔；任何计算异常自动回退内置 `_calc_comp_interval`。
+- `/分段测试` 同步展示每段预计平均间隔（当分段数 >1 且拟人间隔开启时）；新增 `tests/test_typing_pacer.py`（7 项测试覆盖真实 `RespondStage` 集成、生命周期还原、并发隔离、非文本范围与作息联动）。
+
 ## 0.2.3 (2026-12-17)
 
 - 适配 AstrBot 4.30.5 官方插件间服务（`context.service`）：在 `initialize()` 发布 `smart-segment` 服务（`segment_text`）及类型存根；

@@ -11,7 +11,7 @@ desc: >-
   短聊天切出短气泡，长问答/阐述保留结构段落与长段。
   依据 10 万条本地群聊真人消息标定：单条中位 9 字、P90 25 字，
   84% 不以标点结尾，总长 21–40 字时单条约 12–17 字、151–220 字时约 63–85 字。
-version: 0.2.3
+version: 0.3.0
 author: AcceleratorYue
 repo: https://github.com/AcceleratorYue/astrbot_plugin_smart_segment
 social_link: https://github.com/AcceleratorYue

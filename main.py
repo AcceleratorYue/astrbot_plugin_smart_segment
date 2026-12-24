@@ -14,8 +14,13 @@
   结构边界不跨单元合并；长句优先在句末断开。
 
 接入方式：本插件在 on_decorating_result 钩子里把 Plain 拆成多个 Plain 组件，
-内置分段仍需保留（它负责逐段发送和间隔计算），但必须把它的正则改成直通式，
+内置分段仍需保留（它负责逐段发送），但必须把它的正则改成直通式，
 否则会对本插件已经切好的段再切一遍。插件启动时会检查并告警。
+
+发送间隔（0.3.0 起）：默认由本插件 TypingPacer 接管「拟人打字间隔」——
+第 1 条微顿即发，后续按「构思停顿 + 等效字数线性打字 + 少量长尾走神」建模，
+支持松弛摸鱼/标准拟人/专注打字三档与 inner_habitat 昼夜节律联动；
+不改动 AstrBot 核心文件，关闭 typing_interval_enabled 或卸载插件即恢复内置间隔。
 
 作者：AcceleratorYue
 """
@@ -51,8 +56,9 @@ from astrbot.core.star.filter.command import GreedyStr
 
 from . import jev_break
 from .segmenter import ENGINE_VERSION, is_structured_text, segment
+from .typing_pacer import TypingPacer, habitat_speed_scale
 
-VERSION = "0.2.3"
+VERSION = "0.3.0"
 LOG = "[SmartSegment]"
 
 # 高优先级的插件先跑。本插件要处理"最终真的会被发出去"的文本，所以排在
@@ -75,11 +81,20 @@ class SmartSegmentPlugin(Star):
         super().__init__(context)
         self._config = config
         self._warned_builtin = False
+        self._pacer = TypingPacer(self)
         logger.info(f"{LOG} 插件 v{VERSION} 已加载（引擎 {ENGINE_VERSION}）")
 
     async def initialize(self) -> None:
-        """发布 smart-segment 官方插件间服务。"""
+        """发布 smart-segment 官方插件间服务并挂载拟人打字发送间隔。"""
         provide_services(self.context, (SmartSegmentService, _SmartSegmentServiceImpl(self)))
+        if self._bool("typing_interval_enabled", True):
+            mounted = self._pacer.install()
+            if mounted:
+                logger.info(
+                    f"{LOG} 拟人打字间隔已接管内置分段: profile={self._cfg('typing_speed_profile', 'relaxed')} "
+                    f"| 首条微顿 {self._float('typing_first_delay_min', 0.2, 0.0, 10.0)}~{self._float('typing_first_delay_max', 0.8, 0.0, 15.0)}s "
+                    f"| 作息联动={self._bool('typing_habitat_sync', True)}"
+                )
 
     # ------------------------------------------------------------ 配置读取
 
@@ -297,9 +312,19 @@ class SmartSegmentPlugin(Star):
         pieces, jev_used = await self._segment_with_jev(raw)
         tag = "（规则+Jev）" if jev_used else "（纯规则）"
         lines = [f"原文 {len(raw)} 字 → {len(pieces)} 段{tag}"]
+        pacing_on = self._bool("typing_interval_enabled", True) and len(pieces) > 1
+        scale = habitat_speed_scale(event, self._bool("typing_habitat_sync", True))
         for i, piece in enumerate(pieces, 1):
-            lines.append(f"{i}. [{len(piece)}字] {piece}")
+            suffix = ""
+            if pacing_on:
+                est = self._pacer.estimate_mean_interval(piece, i - 1, scale)
+                suffix = f"（首条微顿约 {est}s）" if i == 1 else f"（预计间隔约 {est}s）"
+            lines.append(f"{i}. [{len(piece)}字] {piece}{suffix}")
+        if pacing_on:
+            sync_note = f"，作息倍率 {scale:.2f}" if self._bool("typing_habitat_sync", True) and scale != 1.0 else ""
+            lines.append(f"间隔档位：{self._cfg('typing_speed_profile', 'relaxed')}{sync_note}（以上为均值预估）")
         yield event.plain_result("\n".join(lines))
 
     async def terminate(self) -> None:
+        self._pacer.uninstall()
         logger.info(f"{LOG} 插件已卸载")

@@ -103,7 +103,7 @@ AstrBot 内置分段靠一条正则：
 
 ### 必须配合的配置修改
 
-内置分段逻辑**仍然要开着**——它负责逐段发送和间隔计算（`interval_method=log` 那套"人味节奏"）。
+内置分段逻辑**仍然要开着**——它负责逐段发送（间隔默认由本插件的拟人打字引擎接管，见下文「拟人打字发送间隔」；关闭插件的 `typing_interval_enabled` 时才退回内置 `interval_method` 计算）。
 但它的正则必须改成**直通式**，否则会对本插件已经切好的段再切一遍：
 
 ```json
@@ -148,6 +148,15 @@ AstrBot 内置分段靠一条正则：
 | `skip_if_over_chars` | 0 | 超过多少字不分段（0=不限制） |
 | `warn_on_builtin_regex` | true | 内置正则未直通时告警 |
 | `debug_log` | false | 输出分段结果日志 |
+| `typing_interval_enabled` | true | 启用拟人打字发送间隔（替代内置 `log` 间隔，详见下节） |
+| `typing_speed_profile` | `relaxed` | 打字档位：`relaxed` 松弛摸鱼 / `standard` 标准拟人 / `focused` 专注打字 |
+| `typing_custom_cpm` | 0 | 自定义基础打字速度（汉字/分钟，0 = 用档位默认） |
+| `typing_first_delay_min` / `typing_first_delay_max` | 0.2 / 0.8 | 第 1 条气泡发送前微顿范围（秒） |
+| `typing_habitat_sync` | true | 联动 `inner_habitat` 昼夜节律调速（仅读事件标记，零模型调用） |
+| `typing_image_range` / `typing_face_range` | `2.5,4.8` / `0.8,1.6` | 非首条为图片表情包 / QQ 小表情时的间隔范围（秒） |
+| `typing_voice_range` / `typing_other_range` | `0.5,1.2` / `2.0,4.0` | 非首条为语音 / 其他组件（视频文件等）时的间隔范围（秒） |
+| `typing_max_interval` | 0 | 单段间隔硬上限秒数（0 = 档位默认：22 / 18 / 15 秒） |
+| `typing_debug_log` | false | 输出每段实际间隔与节律倍率日志 |
 | `jev_break_enabled` | false | 启用 Jev 语义辅助分段（直接走 AstrBot 判断模型 `context.decision`，不依赖 attention_gate） |
 | `decision_provider_id` | 空 | AstrBot 判断模型 Provider ID（留空使用系统当前默认判断模型） |
 | `jev_mode` | `smart` | `smart`：聊天软边界打分 + 过长无标点段多刀切分；`overlong_only`：仅切分过长无标点段 |
@@ -155,6 +164,50 @@ AstrBot 内置分段靠一条正则：
 | `jev_min_len` / `jev_piece_len` | 20 / 36 | 聊天软边界打分最小字数 / 过长无标点段切分最小字数 |
 | `jev_break_timeout_ms` | 1200 | 超时毫秒（超时或异常静默回退规则分段） |
 | `jev_break_url` / `jev_break_model` / `jev_break_api_key` | 空 | 外部自定义 Jev 端点兜底（仅未配置 AstrBot 判断模型时使用） |
+
+## 拟人打字发送间隔（0.3.0 起）
+
+内置分段的 `interval_method=log` 是按对数增长：`log(字数+1, 2.8)`，9 字只给约 2.5 秒、90 字也只给约 4.6 秒，且第 1 条气泡前也要睡一遍，容易有「机关枪式连发」的 AI 感。
+
+本插件默认接管**内置分段逐组件发送时的间隔计算**（仍保留内置的逐段发送、`Reply`/`At` 引用头合并、语音单独发、`after_message_sent` 钩子和停止保护，**不修改任何 AstrBot 核心文件**）：
+
+- **仅在内置分段开启且判定需要分段时生效**（因此 AstrBot 内置 `segmented_reply.enable=true` 且 `regex=(?s).+` 直通需保持不变）；
+- **第 1 条微顿即发**：默认只睡 `0.2~0.8s`（LLM 生成整段回复的时间已经相当于真人的思考时间）；
+- **后续文本气泡线性打字模型**：
+  `T = T_think + L_eff / v_type + T_tail`
+  - `T_think`：每条构思/敲击准备的三角分布底盘，以及少量（6%~10%）走神长尾停顿；
+  - `L_eff`：等效字数（中文 1.0、英文数字 0.45、标点 0.55、表情 1.0），超过 25 字部分乘连贯打字折扣系数；
+  - `v_type`：按档位抽样的打字速度（字/秒），模型生成时长越长也不会让分段彼此越挨越紧；
+  - 超 25 字长段封顶保护，避免让人干等过久。
+
+### 三档预设实测均值
+
+| 档位 | 基础速度 | 9 字气泡均值 | 25 字气泡均值 | 40 字气泡均值 | 体感 |
+| --- | --- | --- | --- | --- | --- |
+| `relaxed`（默认，松弛摸鱼） | 188 字/分 | ~6.4s | ~11.5s | ~15.4s | 贴近本群真人多气泡连发实测 |
+| `standard`（标准拟人） | 275 字/分 | ~4.1s | ~7.7s | ~10.6s | 专注聊天、不墨迹 |
+| `focused`（专注打字） | 330 字/分 | ~3.2s | ~6.3s | ~8.7s | 手速快、任务问答 |
+
+> 说明：本机 LivingArchive 21,082 段真人连续发言串中，6–10 字相邻气泡中位数为 7.75s（含看手机分心的长尾），本插件 `relaxed` 默认把典型值放在 6~7s 一档，兼顾像真人与不拖沓；想完全复刻实测中位区间可用 `typing_custom_cpm` 调到 170~180。
+
+### `inner_habitat` 作息联动（默认开启）
+
+当 `typing_habitat_sync=true` 时，直接读取 `inner_habitat` 写入事件 `extra` 的 `_habitat_biorhythm_phase` 和 `_habitat_is_emergency_or_task`（**不读数据库、不额外调模型**）：
+
+| 节律阶段 / 条件 | 速度倍率（>1 更快，<1 更慢） |
+| --- | --- |
+| `deep_sleep` 深睡被叫醒 | ×0.76 |
+| `wind_down` 睡前困倦 | ×0.84 |
+| `dark_phase_rest` 夜间低电量 | ×0.86 |
+| `wake_inertia` 刚醒迷糊 | ×0.88 |
+| `afternoon_dip` 午后犯困 | ×0.92 |
+| `morning_clear` 晨间清醒 | ×1.08 |
+| `evening_bright` 晚间活跃 | ×1.05 |
+| 紧急 / 任务回合（优先于困倦） | ×1.28 |
+
+### 关闭与回退
+
+把插件配置 `typing_interval_enabled` 设为 `false`（或停用/卸载本插件）会立即还原 AstrBot 内置 `_calc_comp_interval`；届时逐段间隔退回 WebUI 内置分段的 `interval_method` 与 `interval` / `log_base` 设置。多会话并发时各回复的气泡序号由 `ContextVar` 隔离，不会互相串台。
 
 ## Jev 语义辅助（0.2.2 起走 AstrBot 判断模型）
 
@@ -175,7 +228,7 @@ AstrBot 内置分段靠一条正则：
 /分段测试 我仔细看了看，这只白发黄瞳的小人我也认不出是谁。拿不准就不瞎猜啦。
 ```
 
-仅管理员可用。会显示原文长度、段数、每段字数与内容。
+仅管理员可用。会显示原文长度、段数、每段字数与内容；当分段数 >1 且拟人打字间隔开启时，还会附上每段的平均间隔估值与当前档位。
 
 ## 实测数据（2026-12-15 重标定）
 
@@ -273,6 +326,7 @@ print(segment("今天去超市买了好多东西，累死了，你呢"))
 
 完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
+- **0.3.0** — 新增拟人打字发送间隔（TypingPacer）：第 1 条微顿、后续按构思+打字速度+长尾建模，三档速度预设 + `inner_habitat` 作息联动 + 非文本组件独立间隔，不改动核心文件
 - **0.2.2** — 空格/中文/行内分点识别（第一处冒号断开、每点单独气泡）+ Jev 迁到 AstrBot 判断模型接口 + 软边界语义打分/过长段安全多刀切分
 - 0.2.1 — 语义边界分级：`。！？` 硬句末直接成条、`；：` 强语义点优先于逗号、时间/比例冒号保护、句末后不再误吞受保护片段
 - 0.2.0 — V6 自适应引擎重构：段长随总长缩放、聊天 `，；：` 软切、结构化语义单元

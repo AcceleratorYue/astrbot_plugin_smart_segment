@@ -5,6 +5,83 @@
     "hint": "开启后本插件接管分段：保护代码/链接/引号/编号 → 按结构/句末/软标点切分 → 按自适应段长打包。需要同时把 AstrBot 内置分段正则改为直通（见 README）。",
     "default": true
   },
+  "typing_interval_enabled": {
+    "description": "启用拟人打字发送间隔",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后由本插件接管内置分段的逐段发送间隔（需保持 AstrBot 内置分段开启、正则 (?s).+ 直通）。第 1 条微顿即发，后续按真人「构思停顿 + 打字速度」拉开节奏，替代内置偏快的 log 对数间隔。关闭或卸载插件即恢复内置间隔。"
+  },
+  "typing_speed_profile": {
+    "description": "打字节奏档位",
+    "type": "string",
+    "options": [
+      "relaxed",
+      "standard",
+      "focused"
+    ],
+    "default": "relaxed",
+    "hint": "relaxed 松弛摸鱼（默认：9 字气泡约 6~7 秒、25 字约 11~12 秒，贴近群聊真人实测）；standard 标准拟人（9 字约 4 秒、25 字约 8 秒）；focused 专注打字（9 字约 3 秒、25 字约 6 秒）。"
+  },
+  "typing_custom_cpm": {
+    "description": "自定义打字速度（汉字/分钟）",
+    "type": "float",
+    "default": 0,
+    "hint": "0 表示使用所选档位默认速度（relaxed=188、standard=275、focused=330）。填写 ≥40 的数值可自定义基础打字速度。"
+  },
+  "typing_first_delay_min": {
+    "description": "第 1 条气泡微顿下限（秒）",
+    "type": "float",
+    "default": 0.2,
+    "hint": "第 1 条发送前不再重复算打字等待，只做一个短促微顿。默认 0.2 秒。"
+  },
+  "typing_first_delay_max": {
+    "description": "第 1 条气泡微顿上限（秒）",
+    "type": "float",
+    "default": 0.8,
+    "hint": "默认 0.8 秒。想让首条 0 秒立即发出可把上下限都设为 0。"
+  },
+  "typing_habitat_sync": {
+    "description": "联动 inner_habitat 作息打字速度",
+    "type": "bool",
+    "default": true,
+    "hint": "读取 inner_habitat 注入事件的昼夜节律：困倦/深睡/睡前/刚醒/午后犯困时打字更慢（如深睡 ×0.76），晨间/晚间清醒略快；紧急或任务回复自动提速（×1.28）。仅读事件标记，零额外模型调用。"
+  },
+  "typing_image_range": {
+    "description": "后续为图片/表情包的间隔（秒）",
+    "type": "string",
+    "default": "2.5,4.8",
+    "hint": "格式：最小,最大。模拟真人去相册挑个表情发出（替代内置固定的 1~1.75 秒）。"
+  },
+  "typing_face_range": {
+    "description": "后续为 QQ 小表情的间隔（秒）",
+    "type": "string",
+    "default": "0.8,1.6",
+    "hint": "格式：最小,最大。QQ 小表情 Face 发送快，间隔较短。"
+  },
+  "typing_voice_range": {
+    "description": "后续为语音的间隔（秒）",
+    "type": "string",
+    "default": "0.5,1.2",
+    "hint": "格式：最小,最大。语音（如语音接管合成的语音）已生成好，紧接文字快速发出。"
+  },
+  "typing_other_range": {
+    "description": "后续为其他组件的间隔（秒）",
+    "type": "string",
+    "default": "2.0,4.0",
+    "hint": "格式：最小,最大。用于视频、文件等非文本组件。"
+  },
+  "typing_max_interval": {
+    "description": "单段间隔硬上限（秒）",
+    "type": "float",
+    "default": 0,
+    "hint": "0 表示按档位默认上限（relaxed=22 秒、standard=18 秒、focused=15 秒），防止特别长的段落让人等太久。"
+  },
+  "typing_debug_log": {
+    "description": "输出拟人打字间隔调试日志",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后在日志中打印每条气泡的实际间隔秒数、触发模型、作息倍率与节律阶段。"
+  },
   "adaptive_target_ratio": {
     "description": "自适应段长系数",
     "type": "float",
