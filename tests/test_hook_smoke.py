@@ -66,6 +66,27 @@ class _Filter:
 
         return deco
 
+    @staticmethod
+    def custom_filter(*a, **k):
+        def deco(fn):
+            return fn
+
+        return deco
+
+    @staticmethod
+    def on_llm_request(priority=0):
+        def deco(fn):
+            return fn
+
+        return deco
+
+    @staticmethod
+    def on_llm_response(priority=0):
+        def deco(fn):
+            return fn
+
+        return deco
+
 
 event_mod.filter = _Filter()
 mc = types.ModuleType("astrbot.api.message_components")

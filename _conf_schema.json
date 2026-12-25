@@ -82,6 +82,50 @@
     "default": false,
     "hint": "开启后在日志中打印每条气泡的实际间隔秒数、触发模型、作息倍率与节律阶段。"
   },
+  "proactive_segment_enabled": {
+    "description": "启用主动消息分段（定时任务 / 工具发送）",
+    "type": "bool",
+    "default": true,
+    "hint": "接管 Context.send_message 出口（覆盖定时任务 send_message_to_user 工具、跨会话工具发送、B站唤醒兜底长文等直接调 context.send_message 的路径）。普通聊天主回复走 RespondStage，不会与本项重复分段。"
+  },
+  "proactive_min_chars": {
+    "description": "主动消息切分最小字数",
+    "type": "int",
+    "default": 25,
+    "hint": "只有总文字数达到该值才切分并按打字间隔发送；低于该值的短提醒（如「该喝水啦」）或纯图直接原样立即发出，不人为拖慢。默认 25 字。"
+  },
+  "proactive_split_with_image": {
+    "description": "带图主动消息切分文字并把图片放最后",
+    "type": "bool",
+    "default": true,
+    "hint": "开启（方案②）：带图消息的文字部分达到阈值时，文字切好按打字间隔逐段发，图片作为最后一条发出。关闭则带图消息整链原样发出，保护图文配对。含语音/文件/视频/合并转发的消息始终整链原样发送。"
+  },
+  "proactive_enable_in_groups": {
+    "description": "在群聊启用主动消息分段",
+    "type": "bool",
+    "default": true
+  },
+  "proactive_enable_in_private": {
+    "description": "在私聊启用主动消息分段",
+    "type": "bool",
+    "default": true
+  },
+  "proactive_interrupt_mode": {
+    "description": "主动消息发送途中被插话的处理模式",
+    "type": "string",
+    "options": [
+      "smart",
+      "off"
+    ],
+    "default": "smart",
+    "hint": "smart（默认）：私聊收到用户新消息立即停发剩余段（不硬发旧内容，含未发图片），并在下一轮 LLM 请求注入临时备注（mark_as_temp，不进长期历史）告知哪些没发；群聊普通未@闲聊不打断、有人 @Bot 或引用回复 Bot 时把剩余文字合并成一条立即收口发完。off：不做插话打断，按节奏发完。"
+  },
+  "proactive_pace_tool_chain": {
+    "description": "连续多次主动工具调用之间加衔接打字间隔",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，20 秒内针对同一会话的第 2 次及后续纯文本主动发送会先补一个打字衔接间隔再发出，避免模型连调几次 send_message_to_user 工具时零间隔连发。"
+  },
   "adaptive_target_ratio": {
     "description": "自适应段长系数",
     "type": "float",

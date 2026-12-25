@@ -2,6 +2,26 @@
 
 本插件遵循 [语义化版本](https://semver.org/lang/zh-CN/)。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## 0.4.0 (2026-12-25)
+
+**新增「主动消息分段」：定时任务、`send_message_to_user` 工具与 `context.send_message` 发送的文本也能拟人分段与打字节奏发送。**
+
+### 背景
+
+AstrBot 4.30.5 中，Agent 定时任务（`AgentWakeupEvent(source="cron")`）与后台自主唤醒（`source="background_task"`）在流水线 `emit_output=False` 下被提示词强制通过 `send_message_to_user` 工具发消息；该工具与插件定时器最终都调用 `Context.send_message` → `platform.send_by_session` 直达底层适配器，既不经过 `on_decorating_result` 也不进 `RespondStage`；QQ 适配器还会把同一 `MessageChain` 中的多个 `Plain` 拼进同一个 OneBot 消息包，导致模型传多个 `plain` 项也仍是一整条长气泡。
+
+### 改动
+
+- **新模块 `proactive_delivery.py`**：插件级包装 `Context.send_message`（`initialize()` 挂载、`terminate()` 完整还原，热重载不叠加）。普通聊天主回复走 `event.send` / `RespondStage`，与主动消息通道天然不相交，绝不重复分段。
+- **分段与打字节奏**：纯文本达到 `proactive_min_chars`（默认 **25 字**）才用现有 `_segment_with_jev` 引擎切分，并复用 `TypingPacer` 打字模型与 `inner_habitat` 作息倍率逐段调用原生 `Context.send_message` 发出（保留群聊 LTM 历史持久化与原生 `bool` 返回值契约）。低于 25 字的短提醒与纯图原样即发、零人为延迟；含语音/文件/视频/合并转发/卡片等非文本组件的链一律整链原样直发。
+- **带图消息默认采用「文字切分 + 图片置末」**（`proactive_split_with_image=True`）：文字达到阈值时逐段按打字间隔发，图片作为最后一条发出；关闭该选项即回到整链原样发出的保守模式。
+- **插话处理**（`proactive_interrupt_mode`，默认 `smart`，`off` 关闭）：
+  - 通过挂在唤醒检查之前的全量 `CustomFilter`（始终返回 False、不唤醒 LLM、忽略 Bot 回声与 `AgentWakeupEvent`）感知新人类消息；
+  - **私聊插话**：用 `asyncio.Event` 提前唤醒睡眠立即停止剩余文字与未发配图（剩余文字/图片写入短期缓存），在新回合 `on_llm_request` 以 `TextPart(...).mark_as_temp()` 注入简短 `<system_note>` 事实备注（`_no_save=True` 不进持久对话历史；模型产出回复后 `on_llm_response` 自动清除备注）——让模型准确知道哪部分发出、哪部分没发，用户追问可自然续讲、转移话题不硬塞；
+  - **群聊插话**：普通未 @ 闲聊不打断，按节奏把当前短串发完；有人 @Bot 或引用回复 Bot 时，把剩余文字（含图片）**合并成一条立即收口发完**，保证信息完整送达又不继续刷屏。
+- **连续工具调用衔接**（`proactive_pace_tool_chain`，默认开启）：同一 UMO 在 20 秒内第 2 次及以上的主动纯文本发送，先发打字衔接间隔再发出，避免模型连调几次 `send_message_to_user` 时零间隔连发。
+- 配置新增 `proactive_*` 系列参数与群/私聊独立开关；新增 `tests/test_proactive_delivery.py`（8 项测试，直接跑真实 `Context.send_message` 与平台 `send_by_session` 链路）。
+
 ## 0.3.0 (2026-12-24)
 
 **新增「拟人打字发送间隔」（TypingPacer）：把逐段间隔交给真人打字模型，替代内置偏快的 `log` 对数间隔。**

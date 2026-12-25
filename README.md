@@ -157,6 +157,12 @@ AstrBot 内置分段靠一条正则：
 | `typing_voice_range` / `typing_other_range` | `0.5,1.2` / `2.0,4.0` | 非首条为语音 / 其他组件（视频文件等）时的间隔范围（秒） |
 | `typing_max_interval` | 0 | 单段间隔硬上限秒数（0 = 档位默认：22 / 18 / 15 秒） |
 | `typing_debug_log` | false | 输出每段实际间隔与节律倍率日志 |
+| `proactive_segment_enabled` | true | 启用主动消息分段（覆盖定时任务 / `send_message_to_user` / `context.send_message`） |
+| `proactive_min_chars` | 25 | 主动消息纯文本切分最小字数（低于此值或纯图原样即发） |
+| `proactive_split_with_image` | true | 带图主动消息：文字切分按节奏发、图片作为最后一条发出（关闭则整链原样发） |
+| `proactive_enable_in_groups` / `proactive_enable_in_private` | true / true | 主动消息分段在群聊 / 私聊的独立开关 |
+| `proactive_interrupt_mode` | `smart` | 插话处理：`smart` 私聊停发+临时备注给模型、群里 @Bot 合并收口 / `off` 不打断 |
+| `proactive_pace_tool_chain` | true | 20 秒内连续主动工具纯文本调用之间补打字衔接间隔 |
 | `jev_break_enabled` | false | 启用 Jev 语义辅助分段（直接走 AstrBot 判断模型 `context.decision`，不依赖 attention_gate） |
 | `decision_provider_id` | 空 | AstrBot 判断模型 Provider ID（留空使用系统当前默认判断模型） |
 | `jev_mode` | `smart` | `smart`：聊天软边界打分 + 过长无标点段多刀切分；`overlong_only`：仅切分过长无标点段 |
@@ -208,6 +214,32 @@ AstrBot 内置分段靠一条正则：
 ### 关闭与回退
 
 把插件配置 `typing_interval_enabled` 设为 `false`（或停用/卸载本插件）会立即还原 AstrBot 内置 `_calc_comp_interval`；届时逐段间隔退回 WebUI 内置分段的 `interval_method` 与 `interval` / `log_base` 设置。多会话并发时各回复的气泡序号由 `ContextVar` 隔离，不会互相串台。
+
+## 主动消息分段：定时任务与工具发送（0.4.0 起）
+
+### 为什么普通分段管不到定时任务？
+
+AstrBot 的 Agent 定时任务（Cron）在唤醒模型时把 `emit_output` 设为 `False`，并在提示词里要求模型**只能用 `send_message_to_user` 工具发消息**；而 `send_message_to_user` 和插件直接调用的 `context.send_message` 都会直达 `platform.send_by_session`，不经过 `on_decorating_result` 和 `RespondStage`。因此定时提醒、跨会话工具发送、`inner_habitat` 自主分享等经常以一整条长文发出。
+
+### 0.4.0 如何解决
+
+插件在 `Context.send_message` 出口做了一层**只针对主动消息**的包装（普通聊天回复走 `event.send` 不经过这里，和上面的「拟人分段 + 打字间隔」互不重叠）：
+
+1. **准入规则（防误伤）**：
+   - 纯文本 ≥ `proactive_min_chars`（默认 **25 字**）才切分；短提醒（如“该喝水啦”）与纯图直接原样即发；
+   - 含语音、文件、视频、合并转发、卡片等组件的链**始终整链原样直发**，绝不拆乱；
+   - 带图消息默认开启 `proactive_split_with_image`：文字按聊天同款分段引擎切分并走打字节奏发出，**图片作为最后一条紧跟发出**。
+2. **打字节奏**：完全复用 `TypingPacer`（首条 `0.2~0.8s` 微顿、松弛/标准/专注三档、`inner_habitat` 作息联动、上限保护）。
+3. **插话与未发内容的处理**（`proactive_interrupt_mode: smart`）：
+
+| 场景 | 剩余未发内容的处理 | 模型侧如何知道 |
+| --- | --- | --- |
+| **私聊收到用户新消息**（会触发新 LLM 回合） | 立即停发剩余文字段与未发配图（不把旧内容硬倒出来） | 通过 `mark_as_temp()` 临时 `<system_note>` 挂在下一次 `on_llm_request`（不进持久历史），注明哪几段/哪张图未发出；模型回复后自动清除。用户追问可自然续讲，转移话题也不突兀 |
+| **群聊普通群友未 @ 的闲聊**（不触发 Bot 唤醒） | 不打断，按打字节奏把当前短串发完 | 内容完整送达，无需备注 |
+| **群聊有人 @Bot 或引用回复 Bot** | 剩余文字合并成 **1 条消息立即收口发完**（不丢信息、不再慢刷屏） | 内容已真实全部发出，无需备注 |
+
+4. **连续多次工具调用**：20 秒内对同一会话的第 2 次及以上主动纯文本发送会自动补一个打字衔接间隔，避免模型连调工具时“秒发连击”。
+5. 关闭 `proactive_segment_enabled` 或将 `proactive_interrupt_mode` 设为 `off` 可单独关闭对应能力；卸载插件会 100% 还原 `Context.send_message`。
 
 ## Jev 语义辅助（0.2.2 起走 AstrBot 判断模型）
 
@@ -326,6 +358,7 @@ print(segment("今天去超市买了好多东西，累死了，你呢"))
 
 完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
+- **0.4.0** — 新增主动消息分段（覆盖定时任务 `send_message_to_user` 与 `Context.send_message`）：25 字准入、带图文字切分+图片置末、私聊插话停发+`mark_as_temp` 备注续接、群里 @Bot 合并收口、连续工具衔接间隔
 - **0.3.0** — 新增拟人打字发送间隔（TypingPacer）：第 1 条微顿、后续按构思+打字速度+长尾建模，三档速度预设 + `inner_habitat` 作息联动 + 非文本组件独立间隔，不改动核心文件
 - **0.2.2** — 空格/中文/行内分点识别（第一处冒号断开、每点单独气泡）+ Jev 迁到 AstrBot 判断模型接口 + 软边界语义打分/过长段安全多刀切分
 - 0.2.1 — 语义边界分级：`。！？` 硬句末直接成条、`；：` 强语义点优先于逗号、时间/比例冒号保护、句末后不再误吞受保护片段

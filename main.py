@@ -57,8 +57,14 @@ from astrbot.core.star.filter.command import GreedyStr
 from . import jev_break
 from .segmenter import ENGINE_VERSION, is_structured_text, segment
 from .typing_pacer import TypingPacer, habitat_speed_scale
+from .proactive_delivery import ProactiveActivityFilter, ProactiveDeliveryController
 
-VERSION = "0.3.0"
+try:
+    from astrbot.core.agent.message import TextPart
+except ImportError:  # pragma: no cover - 极简测试桩环境
+    TextPart = None  # type: ignore[assignment]
+
+VERSION = "0.4.0"
 LOG = "[SmartSegment]"
 
 # 高优先级的插件先跑。本插件要处理"最终真的会被发出去"的文本，所以排在
@@ -82,6 +88,7 @@ class SmartSegmentPlugin(Star):
         self._config = config
         self._warned_builtin = False
         self._pacer = TypingPacer(self)
+        self._proactive_ctrl = ProactiveDeliveryController(self)
         logger.info(f"{LOG} 插件 v{VERSION} 已加载（引擎 {ENGINE_VERSION}）")
 
     async def initialize(self) -> None:
@@ -94,6 +101,13 @@ class SmartSegmentPlugin(Star):
                     f"{LOG} 拟人打字间隔已接管内置分段: profile={self._cfg('typing_speed_profile', 'relaxed')} "
                     f"| 首条微顿 {self._float('typing_first_delay_min', 0.2, 0.0, 10.0)}~{self._float('typing_first_delay_max', 0.8, 0.0, 15.0)}s "
                     f"| 作息联动={self._bool('typing_habitat_sync', True)}"
+                )
+        if self._bool("proactive_segment_enabled", True):
+            if self._proactive_ctrl.install():
+                split_img_mode = "文字切分+图片置末" if self._bool("proactive_split_with_image", True) else "整链保留"
+                logger.info(
+                    f"{LOG} 主动消息分段已接管 Context.send_message: 阈值={self._int('proactive_min_chars', 25, 1, 500)}字 "
+                    f"| 带图={split_img_mode} | 插话处理={self._cfg('proactive_interrupt_mode', 'smart')}"
                 )
 
     # ------------------------------------------------------------ 配置读取
@@ -298,6 +312,46 @@ class SmartSegmentPlugin(Star):
 
         return pieces, jev_used
 
+    # ------------------------------------------------------------ 主动消息分段钩子
+
+    @filter.custom_filter(ProactiveActivityFilter, False)
+    async def track_proactive_activity(self, event: AstrMessageEvent):
+        """全量消息活动时间感知（过滤函数始终返回 False，不会触发唤醒）。"""
+        return
+
+    @filter.on_llm_request(priority=200)
+    async def inject_proactive_unsent_note(
+        self, event: AstrMessageEvent, req: ProviderRequest
+    ) -> None:
+        """私聊主动串被打断后，把尚未发出的内容作为临时备注挂给这一轮 LLM 请求。"""
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if not umo:
+            return
+        note = self._proactive_ctrl.build_unsent_context_note(umo)
+        if not note:
+            return
+        try:
+            if TextPart is not None and hasattr(req, "extra_user_content_parts"):
+                parts = getattr(req, "extra_user_content_parts", None)
+                if parts is None:
+                    req.extra_user_content_parts = []
+                req.extra_user_content_parts.append(TextPart(text=note).mark_as_temp())
+                return
+            base = str(getattr(req, "prompt", "") or "")
+            req.prompt = f"{base}\n\n{note}" if base else note
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"{LOG} 注入主动未发备注失败: {exc}")
+
+    @filter.on_llm_response(priority=-200)
+    async def clear_proactive_unsent_note(self, event: AstrMessageEvent, resp: Any) -> None:
+        """模型已带着未发备注生成回复后清除备注，避免后续无关轮次继续附带。"""
+        try:
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            if umo:
+                self._proactive_ctrl.clear_unsent_note(umo)
+        except Exception:
+            pass
+
     # ------------------------------------------------------------ 调试命令
 
     @filter.command("分段测试")
@@ -326,5 +380,6 @@ class SmartSegmentPlugin(Star):
         yield event.plain_result("\n".join(lines))
 
     async def terminate(self) -> None:
+        self._proactive_ctrl.uninstall()
         self._pacer.uninstall()
         logger.info(f"{LOG} 插件已卸载")
