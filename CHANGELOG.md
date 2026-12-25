@@ -2,6 +2,17 @@
 
 本插件遵循 [语义化版本](https://semver.org/lang/zh-CN/)。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## 0.4.1 (2026-12-25)
+
+**紧急修复：`Context.send_message` 与 `voice_reply` 等插件交错热重载时出现包装环导致无限递归（`maximum recursion depth exceeded`）的缺陷。**
+
+- **根因**：0.4.0 与本地的 `voice_reply`（`voice_reply/main.py` 同样包装 `Context.send_message`）都采用「保存当前类方法 -> 类属性覆盖 -> 卸载时直接恢复保存值」的方式包装同一个类方法。当二者交错热重载（例如 19:24:31 先后重载 `smart_segment` 与 `voice_reply`），保存的“原方法”指针会互相指向对方的包装器（`voice_reply._patched_send` ↔ `smart_segment` 旧 wrapper），形成引用环；在旧 wrapper 的 `except Exception` 兜底里再次调用 `orig_send` 会重新触发对方包装，导致同一任务在数小时内持续爆发数万次 `maximum recursion depth exceeded` 回退警告（兜底未触及 QQ 投递，未造成重复刷屏）。
+- **修复**：
+  1. 将共享状态（`wrapper`、`downstream`、`active`、`ContextVar` 深度计数器）统一存放在核心 `Context._ss_proactive_state` 单一状态槽中，即使模块被重复导入也只共享同一个 wrapper；
+  2. 引入 `ContextVar` 深度计数防重入：进入本 wrapper 后（`depth >= 1`）的任何嵌套回调（含 `voice_reply._voice_reply_original_send` 回调链）直接调用与原生等价的底层发送 `_direct_core_send`（直达 `platform.send_by_session` 并保留 trace 与群聊 LTM 持久化，不经过 `Context.send_message` 类属性），从数学上保证循环最多 2 步落地；
+  3. 我们的分段与合并子发送全部走 `_direct_core_send`，不再重入 `Context.send_message`；卸载时仅在本实例为当前活跃实例且 `Context.send_message` 仍为本 wrapper 时才恢复类属性，绝不覆盖其他插件后挂的包装。
+- **测试**：`test_proactive_delivery.py` 扩充至 10 项——包含直接绑定真实 `voice_reply` `_install_send_hook` / `_remove_send_hook` 进行 50 步随机交错热重载压力测试（零递归、零异常回退警告）及语音整体转换优先于文字分段顺序测试。
+
 ## 0.4.0 (2026-12-25)
 
 **新增「主动消息分段」：定时任务、`send_message_to_user` 工具与 `context.send_message` 发送的文本也能拟人分段与打字节奏发送。**

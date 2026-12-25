@@ -22,6 +22,7 @@ from astrbot.api.message_components import At, Image, Plain, Record  # noqa: E40
 from astrbot.core.message.message_event_result import MessageChain  # noqa: E402
 from astrbot.core.provider.entities import ProviderRequest  # noqa: E402
 from astrbot.core.star.context import Context as CoreContext  # noqa: E402
+_TRUE_CORE_ORIG_SEND = CoreContext.send_message
 
 import astrbot_plugin_smart_segment.proactive_delivery as pd_mod  # noqa: E402  # type: ignore
 
@@ -112,10 +113,15 @@ def _stub_segments(plugin, pieces=PIECES_4):
 
 class ProactiveDeliveryTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
-        if hasattr(CoreContext, "_ss_proactive_orig_send_message"):
-            CoreContext.send_message = CoreContext._ss_proactive_orig_send_message
-            setattr(CoreContext, "_ss_proactive_wrapped", False)
-        pd_mod._ACTIVE_CONTROLLER = None
+        st = getattr(CoreContext, "_ss_proactive_state", None)
+        if isinstance(st, dict) and st.get("active") is not None:
+            try:
+                st["active"].uninstall()
+            except Exception:
+                pass
+        if hasattr(CoreContext, "_ss_proactive_state"):
+            delattr(CoreContext, "_ss_proactive_state")
+        CoreContext.send_message = _TRUE_CORE_ORIG_SEND
 
     async def test_install_uninstall_and_hot_reload(self):
         orig = CoreContext.send_message
@@ -353,6 +359,165 @@ class ProactiveDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(len(delays) >= 1 and delays[0] > 2.0, delays)
         finally:
             plugin._proactive_ctrl.uninstall()
+
+
+
+
+class VoiceReplyInterleaveStressTests(unittest.IsolatedAsyncioTestCase):
+    """与真实 voice_reply Context.send_message 包装逻辑交错热重载的压力测试。"""
+
+    def tearDown(self):
+        from astrbot.core.star.context import Context as C
+        st = getattr(C, "_ss_proactive_state", None)
+        if isinstance(st, dict):
+            for key in ("active", "base"):
+                st[key] = st.get("direct_send") if key == "base" else None
+            st["downstream"] = st.get("direct_send")
+            C.send_message = st["direct_send"] if st.get("wrapper") is C.send_message else C.send_message
+            setattr(C, "_ss_proactive_state", None)
+        for k in ("_voice_reply_original_send", "_voice_reply_owner"):
+            if hasattr(C, k):
+                delattr(C, k)
+
+    async def test_50_interleaved_reloads_never_recurse_with_real_voice_hook(self):
+        import random
+        import astrbot_plugin_voice_reply.main as vr_mod  # type: ignore
+
+        C = CoreContext
+
+        # 保存类原始的纯原生方法作为测试起点
+        base_send = C.send_message
+        C.send_message = base_send
+        for k in ("_voice_reply_original_send", "_voice_reply_owner"):
+            if hasattr(C, k):
+                delattr(C, k)
+
+        def make_fake_vr():
+            vr = types.SimpleNamespace()
+            vr._cfg = lambda k, d=None: False  # 不触发语音转换，纯透传管道测试
+            async def _mvp(session, chain):
+                return chain
+            vr._maybe_voice_proactive = _mvp
+            vr._install_send_hook = lambda: vr_mod.VoiceReply._install_send_hook(vr)
+            vr._remove_send_hook = lambda: vr_mod.VoiceReply._remove_send_hook(vr)
+            return vr
+
+        fake_vr = make_fake_vr()
+        active_plugin = None
+
+        def do_smart_reload():
+            nonlocal active_plugin
+            if active_plugin is not None:
+                active_plugin._proactive_ctrl.uninstall()
+            p = main_mod.SmartSegmentPlugin(types.SimpleNamespace(), {
+                "enable": True, "proactive_min_chars": 25, "typing_speed_profile": "relaxed"
+            })
+            p._pacer.preset = lambda: {  # type: ignore[method-assign]
+                "cpm": 9000, "think_tri": (0.01, 0.02, 0.01), "tail_prob": 0.0,
+                "tail_range": (0.01, 0.02), "long_discount": 1.0, "min_interval": 0.01, "max_interval": 0.02,
+            }
+            p._proactive_ctrl.install()
+            active_plugin = p
+
+        def do_voice_reload():
+            fake_vr._remove_send_hook()
+            fake_vr._install_send_hook()
+
+        def do_voice_install():
+            fake_vr._install_send_hook()
+
+        def do_voice_remove():
+            fake_vr._remove_send_hook()
+
+        actions = [do_smart_reload, do_voice_reload, do_voice_install, do_voice_remove]
+        warnings_captured: list[str] = []
+        orig_warn = tpd_logger_warn = None
+
+        import astrbot_plugin_smart_segment.proactive_delivery as real_pd
+        orig_logger_warn = real_pd.logger.warning
+        real_pd.logger.warning = lambda msg, *a, **k: warnings_captured.append(str(msg))
+
+        try:
+            random.seed(42)
+            # 包含必现坏序：先 smart 再 voice，然后 smart reload、voice reload、smart reload...
+            do_smart_reload()
+            do_voice_install()
+            do_smart_reload()
+            do_voice_reload()
+
+            for step in range(50):
+                random.choice(actions)()
+                ctx, plat = _make_core_context()
+                short_ok = await asyncio.wait_for(
+                    C.send_message(ctx, "napcat:GroupMessage:888", MessageChain([Plain("短提醒直接发")])), timeout=2.0
+                )
+                self.assertTrue(short_ok)
+
+                long_text = "这是一条用来验证交错热重载不会递归的测试长文本，包含足够多的汉字确保触发分段与发送逻辑，保证消息能够完整送达。"
+                long_ok = await asyncio.wait_for(
+                    C.send_message(ctx, "napcat:GroupMessage:888", MessageChain([Plain(long_text)])), timeout=2.0
+                )
+                self.assertTrue(long_ok)
+                # 内容完整送达（分段拼接或合并去空白后包含全部核心字符）
+                total_text = "".join(c.get_plain_text() for c in plat.sent_chains)
+                self.assertIn("测试长文本", total_text)
+                self.assertIn("完整送达", total_text)
+
+            self.assertEqual(
+                [w for w in warnings_captured if "主动消息分段异常" in w],
+                [],
+                f"出现分段异常回退警告: {warnings_captured[:5]}",
+            )
+        finally:
+            if active_plugin is not None:
+                active_plugin._proactive_ctrl.uninstall()
+            fake_vr._remove_send_hook()
+            real_pd.logger.warning = orig_logger_warn
+            C.send_message = base_send
+
+
+class VoiceConversionOrderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_voice_reply_converts_full_proactive_text_once_without_splitting(self):
+        import astrbot_plugin_voice_reply.main as vr_mod  # type: ignore
+        C = CoreContext
+        base_send = C.send_message
+        C.send_message = base_send
+        for k in ("_voice_reply_original_send", "_voice_reply_owner"):
+            if hasattr(C, k):
+                delattr(C, k)
+        st0 = getattr(C, "_ss_proactive_state", None)
+        if st0 is not None:
+            setattr(C, "_ss_proactive_state", None)
+
+        calls = []
+
+        async def mvp(session, chain):
+            calls.append(len(chain.chain))
+            return MessageChain([Record(file="proactive_voice.wav")])
+
+        fake_vr = types.SimpleNamespace(_cfg=lambda k, d=None: True, _maybe_voice_proactive=mvp)
+        fake_vr._install_send_hook = lambda: vr_mod.VoiceReply._install_send_hook(fake_vr)
+        fake_vr._remove_send_hook = lambda: vr_mod.VoiceReply._remove_send_hook(fake_vr)
+
+        p = main_mod.SmartSegmentPlugin(types.SimpleNamespace(), {"enable": True, "proactive_min_chars": 25})
+        p._proactive_ctrl.install()
+        fake_vr._install_send_hook()  # voice 后装，外层为 voice_reply
+
+        ctx, plat = _make_core_context()
+        try:
+            txt = "这是一段超过二十五字的语音提醒测试文字" * 4
+            ok = await C.send_message(ctx, "napcat:FriendMessage:1001", MessageChain([Plain(txt)]))
+            self.assertTrue(ok)
+            self.assertEqual(len(calls), 1, "语音接管应只针对整段完整文本触发一次")
+            self.assertEqual(len(plat.sent_chains), 1, "转换出的语音 Record 不应被拆成多段")
+            self.assertIsInstance(plat.sent_chains[0].chain[0], Record)
+        finally:
+            fake_vr._remove_send_hook()
+            p._proactive_ctrl.uninstall()
+            st = getattr(C, "_ss_proactive_state", None)
+            if isinstance(st, dict):
+                delattr(C, "_ss_proactive_state")
+            C.send_message = base_send
 
 
 if __name__ == "__main__":

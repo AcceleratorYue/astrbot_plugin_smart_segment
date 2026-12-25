@@ -64,7 +64,7 @@ try:
 except ImportError:  # pragma: no cover - 极简测试桩环境
     TextPart = None  # type: ignore[assignment]
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 LOG = "[SmartSegment]"
 
 # 高优先级的插件先跑。本插件要处理"最终真的会被发出去"的文本，所以排在

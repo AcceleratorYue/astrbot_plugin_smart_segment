@@ -72,17 +72,11 @@ except ImportError:  # pragma: no cover
 
 LOG = "[SmartSegment]"
 
-# 防止我们自己的逐段原生发送再次进入包装器
-_IN_PROACTIVE_DISPATCH: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "smart_segment_in_proactive_dispatch", default=False
-)
+# 防止我们自己的逐段原生发送再次进入包装器（存于核心 Context 类上，模块重复导入也共享）
+_DEPTH_ATTR = "_ss_proactive_depth_var"
+_STATE_ATTR = "_ss_proactive_state"
 
-# RespondStage 式的幂等挂载标记（存于核心 Context 类上，热重载只保留一份原方法）
-_ORIG_SEND_ATTR = "_ss_proactive_orig_send_message"
-_WRAPPED_ATTR = "_ss_proactive_wrapped"
-_ACTIVE_CONTROLLER: "ProactiveDeliveryController | None" = None
-
-# 单次未发备注保留多久（秒）：覆盖门控重试、流式重建等延迟，过期自动清理
+# 单次未发备注保留多久# 单次未发备注保留多久（秒）：覆盖门控重试、流式重建等延迟，过期自动清理
 _UNSENT_NOTE_TTL_SECONDS = 300.0
 
 
@@ -102,12 +96,15 @@ class ProactiveActivityFilter(CustomFilter):
         super().__init__(raise_error=raise_error, **kwargs)
 
     def filter(self, event: Any, cfg_data: Any) -> bool:
-        ctrl = _ACTIVE_CONTROLLER
-        if ctrl is not None:
-            try:
+        try:
+            from astrbot.core.star.context import Context as CoreContext
+
+            st = getattr(CoreContext, _STATE_ATTR, None)
+            ctrl = st.get("active") if isinstance(st, dict) else None
+            if ctrl is not None and getattr(ctrl, "_installed", False):
                 ctrl.record_human_activity(event)
-            except Exception:
-                pass
+        except Exception:
+            pass
         return False
 
 
@@ -127,59 +124,186 @@ class ProactiveDeliveryController:
     # ------------------------------------------------------------ 生命周期
 
     def install(self) -> bool:
-        global _ACTIVE_CONTROLLER
+        """挂载 Context.send_message 包装（共享状态槽 + 深度防重入 + 安全卸载）。
+
+        彻底避免与 voice_reply / AstrNa 等同样包装 Context.send_message 的插件在
+        交错热重载时形成相互引用环（A 存 B、B 又回调 A）：
+        - 共享 state 存在核心 ``Context`` 类上，模块即使被重复 import 也只共享一份 wrapper 与状态；
+        - ``ContextVar`` 深度计数：进入本 wrapper 后 ``depth >= 1`` 的任何嵌套回调直接走原生底层发送
+          ``direct_send``（不经过 ``Context.send_message`` 类属性），从根上杜绝无限递归；
+        - 卸载时只有当 ``Context.send_message`` 当前确实还是本 wrapper 时才恢复类属性，
+          绝不覆盖其它插件后续挂上的包装；卸载后残留的引用因 ``active=None`` 也只会做纯透传。
+        """
         try:
             from astrbot.core.star.context import Context as CoreContext
         except Exception as exc:  # pragma: no cover
             logger.warning(f"{LOG} 无法导入核心 Context，主动消息分段未挂载: {exc}")
             return False
 
-        if not getattr(CoreContext, _WRAPPED_ATTR, False):
-            setattr(CoreContext, _ORIG_SEND_ATTR, CoreContext.send_message)
-            orig_send = getattr(CoreContext, _ORIG_SEND_ATTR)
+        import contextvars as _cv
 
-            async def _wrapped_send_message(
-                self_context: Any, session: Any, message_chain: Any
-            ) -> bool:
-                ctrl = _ACTIVE_CONTROLLER
-                if (
-                    ctrl is None
-                    or not ctrl._installed
-                    or _IN_PROACTIVE_DISPATCH.get()
-                ):
-                    return await orig_send(self_context, session, message_chain)
+        state = getattr(CoreContext, _STATE_ATTR, None)
+        if not isinstance(state, dict) or not state.get("wrapper"):
+            depth_var = _cv.ContextVar("smart_segment_ctx_send_depth", default=0)
+            direct_send = self._make_direct_core_send()
+
+            async def _wrapper(ctx_self: Any, session: Any, message_chain: Any) -> bool:
+                st = getattr(CoreContext, _STATE_ATTR, None) or {}
+                dvar = st.get("depth_var") or depth_var
+                cur_depth = int(dvar.get(0) or 0)
+                if cur_depth >= 1:
+                    return await st["direct_send"](ctx_self, session, message_chain)
+                tok = dvar.set(cur_depth + 1)
                 try:
-                    return await ctrl.handle_send(self_context, orig_send, session, message_chain)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"{LOG} 主动消息分段异常，回退原样发送: {exc}")
-                    return await orig_send(self_context, session, message_chain)
+                    active = st.get("active")
+                    down = st.get("downstream")
+                    if active is None or not getattr(active, "_installed", False) or down is None or down is _wrapper:
+                        return await st["direct_send"](ctx_self, session, message_chain)
+                    try:
+                        return await active.handle_send(
+                            ctx_self, down, session, message_chain
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"{LOG} 主动消息分段异常，按原生方式直发: {exc}")
+                        return await st["direct_send"](ctx_self, session, message_chain)
+                finally:
+                    dvar.reset(tok)
 
-            CoreContext.send_message = _wrapped_send_message  # type: ignore[method-assign]
-            setattr(CoreContext, _WRAPPED_ATTR, True)
+            state = {
+                "depth_var": depth_var,
+                "wrapper": _wrapper,
+                "base": direct_send,
+                "downstream": direct_send,
+                "direct_send": direct_send,
+                "active": None,
+            }
+            setattr(CoreContext, _STATE_ATTR, state)
 
-        _ACTIVE_CONTROLLER = self
+        wrapper = state["wrapper"]
+        direct_send = state["direct_send"]
+        cur = CoreContext.send_message
+        vr_orig = getattr(CoreContext, "_voice_reply_original_send", None)
+
+        if vr_orig is wrapper:
+            # voice_reply 外层包着我们：保持 voice_reply 在外（先整体处理语音，再把文字交给我们分段），
+            # 我们作为其 original 时下游直接用 direct_send，绝不反调 voice_reply 形成回路。
+            state["base"] = direct_send
+            state["downstream"] = direct_send
+            if cur is wrapper:
+                # 当前类属性是我们的 wrapper 且 voice_reply 指向我们（外部曾覆盖类属性）：恢复为类属性原样直发由 voice 管
+                pass
+        else:
+            if cur is wrapper:
+                # 当前类属性已经是我们的 wrapper：保留原下游（若原下游自身也是本 wrapper 则降为 direct）
+                down = state.get("downstream")
+                if down is None or down is wrapper:
+                    state["downstream"] = direct_send
+            else:
+                # 我们是新装到 Context.send_message 上：把当前的 cur 作为下游（如 voice_reply 在内层时保留其语音处理）
+                state["base"] = cur
+                state["downstream"] = cur if cur is not wrapper else direct_send
+            CoreContext.send_message = wrapper  # type: ignore[method-assign]
+
+        state["active"] = self
+        self._direct_send = direct_send
         self._installed = True
         return True
 
     def uninstall(self) -> None:
-        global _ACTIVE_CONTROLLER
+        """摘除 active 指针；绝不盲目覆盖其它插件后来挂上的 Context.send_message。"""
         self._installed = False
-        # 唤醒所有正在等待的主动串让它尽快自行退出
-        for ev in list(self._wake_events.values()):
-            ev.set()
-        if _ACTIVE_CONTROLLER is not self:
-            return
-        _ACTIVE_CONTROLLER = None
         try:
             from astrbot.core.star.context import Context as CoreContext
 
-            if getattr(CoreContext, _WRAPPED_ATTR, False):
-                CoreContext.send_message = getattr(CoreContext, _ORIG_SEND_ATTR)  # type: ignore[method-assign]
-                setattr(CoreContext, _WRAPPED_ATTR, False)
+            state = getattr(CoreContext, _STATE_ATTR, None)
+            if not isinstance(state, dict):
+                return
+            active = state.get("active")
+            if active is not None and active is not self:
+                # 新实例已经接管，旧实例 terminate 只做自身标记清理，绝不碰共享状态
+                return
+            state["active"] = None
+            direct_send = state["direct_send"]
+            if CoreContext.send_message is state.get("wrapper"):
+                target = state.get("base")
+                if target is None or target is state["wrapper"]:
+                    target = direct_send
+                CoreContext.send_message = target  # type: ignore[method-assign]
+            # 残留引用（如 voice_reply._voice_reply_original_send 还指着我们的 wrapper）一律纯透传
+            state["downstream"] = direct_send
         except Exception as exc:  # pragma: no cover
             logger.debug(f"{LOG} 还原 Context.send_message 异常: {exc}")
+
+    @staticmethod
+    def _make_direct_core_send():
+        """返回与原生 Context.send_message 等价的底层发送函数（不经过 Context.send_message 类属性）。"""
+
+        async def _direct_core_send(core_context: Any, session: Any, message_chain: Any) -> bool:
+            from astrbot.core.platform.astr_message_event import (
+                MessageSesion,
+                current_message_event,
+                streaming_response_event,
+            )
+            from astrbot.core.platform.message_type import MessageType
+
+            if isinstance(session, str):
+                session = MessageSesion.from_str(session)
+            for platform in core_context.platform_manager.platform_insts:
+                if platform.meta().id != session.platform_name:
+                    continue
+                await platform.send_by_session(session, message_chain)
+                try:
+                    event = current_message_event.get()
+                    if (
+                        event is not None
+                        and getattr(event, "_execution_active", False)
+                        and getattr(message_chain, "chain", None)
+                        and streaming_response_event.get() is not event
+                    ):
+                        event.trace.record(
+                            "response_sent",
+                            kind="response",
+                            message=event._outline_chain(message_chain.chain),
+                            component_types=[str(c.type) for c in message_chain.chain],
+                            component_count=len(message_chain.chain),
+                            message_type=message_chain.type,
+                            target_umo=str(session),
+                        )
+                except Exception:
+                    pass
+                try:
+                    settings = (
+                        core_context.get_config(umo=str(session)).get("provider_ltm_settings", {})
+                        if callable(getattr(core_context, "get_config", None))
+                        else {}
+                    )
+                    if (
+                        getattr(session, "message_type", None) == MessageType.GROUP_MESSAGE
+                        and platform.meta().name != "webchat"
+                        and settings.get("group_message_history_enable", False)
+                        and getattr(core_context, "message_history_manager", None) is not None
+                    ):
+                        await core_context.message_history_manager.insert_message_chain(
+                            platform_id=session.platform_id,
+                            user_id=str(session),
+                            message_chain=message_chain,
+                            role="bot",
+                            sender_id="bot",
+                            sender_name="bot",
+                            max_messages=max(
+                                1,
+                                int(settings.get("group_message_history_max_cnt", 700)),
+                            ),
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"Failed to persist a proactive group message: {exc}")
+                return True
+            logger.warning(f"cannot find platform for session {str(session)}, message not sent")
+            return False
+
+        return _direct_core_send
 
     # ------------------------------------------------------------ 活动感知
 
@@ -311,6 +435,18 @@ class ProactiveDeliveryController:
             return False
         return True
 
+    async def _pass_through(self, orig_send: Any, core_context: Any, session: Any, message_chain: Any) -> bool:
+        """向下游传递（走 voice_reply 的语音接管等），若下游指向自己或 None 则直接走原生底层发送。"""
+        st = getattr(type(core_context), "_ss_proactive_state", None) or {}
+        our_wrapper = st.get("wrapper")
+        direct = st.get("direct_send") or getattr(self, "_direct_send", None)
+        if orig_send is None or orig_send is our_wrapper or getattr(orig_send, "_ss_is_our_wrapper", False):
+            if callable(direct):
+                return await direct(core_context, session, message_chain)
+        # voice_reply 的 _patched_send 会读 Context._voice_reply_original_send；若该指针指回我们的 wrapper，
+        # 深度守卫（depth>=1 -> direct_send）会自动落地，不会形成循环。
+        return await orig_send(core_context, session, message_chain)
+
     async def handle_send(
         self,
         core_context: Any,
@@ -318,22 +454,23 @@ class ProactiveDeliveryController:
         session: Any,
         message_chain: Any,
     ) -> bool:
+        direct_send = getattr(self, "_direct_send", None) or orig_send
         chain_items = list(getattr(message_chain, "chain", None) or [])
         if not chain_items:
-            return await orig_send(core_context, session, message_chain)
+            return await self._pass_through(orig_send, core_context, session, message_chain)
 
         umo_str = str(session or "")
         if not umo_str:
-            return await orig_send(core_context, session, message_chain)
+            return await self._pass_through(orig_send, core_context, session, message_chain)
         is_group = "GroupMessage" in umo_str or getattr(getattr(session, "message_type", None), "value", "") == "GroupMessage"
 
         if not self.should_handle_session(umo_str, is_group):
-            return await orig_send(core_context, session, message_chain)
+            return await self._pass_through(orig_send, core_context, session, message_chain)
 
         # 含非纯文本/图片组件（语音、文件、视频、合并转发、卡片等）直接原样发送
         allowed_types = (Plain, At, Reply, Image)
         if any(not isinstance(c, allowed_types) for c in chain_items):
-            return await orig_send(core_context, session, message_chain)
+            return await self._pass_through(orig_send, core_context, session, message_chain)
 
         prefix_comps = [c for c in chain_items if isinstance(c, (At, Reply))]
         image_comps = [c for c in chain_items if isinstance(c, Image)]
@@ -358,11 +495,8 @@ class ProactiveDeliveryController:
             }
             trans_delay = self._plugin._pacer.compute_interval(Plain(full_text[:30]), {**pace_ctx, "seen": 1})
             await self._sleep_or_wakeup(umo_str, trans_delay, interruptible=False)
-            token_t = _IN_PROACTIVE_DISPATCH.set(True)
-            try:
+            if True:
                 ok_t = await orig_send(core_context, session, message_chain)
-            finally:
-                _IN_PROACTIVE_DISPATCH.reset(token_t)
             if ok_t:
                 self._last_send_finish_ts[umo_str] = time.time()
             return ok_t
@@ -370,16 +504,16 @@ class ProactiveDeliveryController:
         min_chars = self._plugin._int("proactive_min_chars", 25, 1, 500)
         if not full_text or len(full_text) < min_chars:
             # 短提醒或纯图：原样立即发出，不拆也不加打字延迟
-            return await orig_send(core_context, session, message_chain)
+            return await self._pass_through(orig_send, core_context, session, message_chain)
 
         if image_comps and not self._plugin._bool("proactive_split_with_image", True):
-            return await orig_send(core_context, session, message_chain)
+            return await self._pass_through(orig_send, core_context, session, message_chain)
 
         # 调用现有同款分段引擎
         pieces, _jev_used = await self._plugin._segment_with_jev(full_text)
         pieces = [p.strip() for p in (pieces or []) if p and p.strip()]
         if not pieces:
-            return await orig_send(core_context, session, message_chain)
+            return await self._pass_through(orig_send, core_context, session, message_chain)
 
         if not image_comps and len(pieces) <= 1 and not self._should_pace_tool_chain(umo_str):
             # 无需切分且不在连续工具连发窗口内：原样直发，零额外延迟（记录完成时间供后续连调检测）
@@ -399,6 +533,7 @@ class ProactiveDeliveryController:
                 prefix_comps,
                 pieces,
                 image_comps,
+                direct_send=direct_send,
             )
 
     def _should_pace_tool_chain(self, umo: str) -> bool:
@@ -449,7 +584,11 @@ class ProactiveDeliveryController:
         prefix_comps: list[Any],
         pieces: list[str],
         image_comps: list[Any],
+        *,
+        direct_send: Any = None,
     ) -> bool:
+        if direct_send is None:
+            direct_send = getattr(self, "_direct_send", None) or orig_send
         pacer = self._plugin._pacer
         scale = habitat_speed_scale(
             self._safe_current_event(), self._plugin._bool("typing_habitat_sync", True)
@@ -458,74 +597,60 @@ class ProactiveDeliveryController:
         interrupt_mode = str(self._plugin._cfg("proactive_interrupt_mode", "smart") or "smart").strip().lower()
         interrupt_on = interrupt_mode != "off"
 
-        # 连续工具调用之间的衔接延迟（上一次主动消息刚发完 20s 内又调工具发新文本）
+        # 连续工具调用之间的衔接延迟
         if self._should_pace_tool_chain(umo_str):
             trans_delay = pacer.compute_interval(Plain(pieces[0]), {"seen": 1, "scale": scale})
-            token_t = _IN_PROACTIVE_DISPATCH.set(True)
-            try:
-                woke = await self._sleep_or_wakeup(
-                    umo_str, trans_delay, interruptible=interrupt_on, explicit_only=is_group
-                )
-            finally:
-                _IN_PROACTIVE_DISPATCH.reset(token_t)
+            woke = await self._sleep_or_wakeup(
+                umo_str, trans_delay, interruptible=interrupt_on, explicit_only=is_group
+            )
             if woke and not is_group:
                 self._save_unsent_note(umo_str, pieces, bool(image_comps))
                 return True
 
-        token = _IN_PROACTIVE_DISPATCH.set(True)
-        try:
-            sent_any_text = False
-            for i, piece in enumerate(pieces):
-                delay = pacer.compute_interval(Plain(piece), pace_ctx)
-                woke = await self._sleep_or_wakeup(
-                    umo_str, delay, interruptible=interrupt_on, explicit_only=is_group
-                )
+        sent_any_text = False
+        for i, piece in enumerate(pieces):
+            delay = pacer.compute_interval(Plain(piece), pace_ctx)
+            woke = await self._sleep_or_wakeup(
+                umo_str, delay, interruptible=interrupt_on, explicit_only=is_group
+            )
 
-                if woke:
-                    if not is_group:
-                        self._save_unsent_note(umo_str, pieces[i:], bool(image_comps))
-                        return True
-                    # 群里有人明确找 Bot 说话：剩余文字合并成一条立刻收口发完
-                    rest_text = "\n".join(pieces[i:])
-                    comps = ([*(prefix_comps if not sent_any_text else [])]) + [
-                        Plain(rest_text),
-                        *image_comps,
-                    ]
-                    res = await orig_send(
-                        core_context, session, MessageChain(chain=comps)
-                    )
-                    self._last_send_finish_ts[umo_str] = time.time()
-                    logger.info(
-                        f"{LOG} 群聊主动消息被 @Bot/引用插话，已将剩余 {len(pieces) - i} 段合并收口发出"
-                    )
-                    return bool(res)
-
-                chain_out = MessageChain(
-                    chain=([*(prefix_comps if i == 0 else [])] + [Plain(piece)])
-                )
-                ok = await orig_send(core_context, session, chain_out)
-                if not ok:
-                    return False
-                sent_any_text = True
-
-            # 所有文字段发完后，末尾图片作为最后一条发出（若配置了方案 ②）
-            if image_comps:
-                d_img = pacer.compute_interval(image_comps[0], pace_ctx)
-                woke = await self._sleep_or_wakeup(
-                    umo_str, d_img, interruptible=interrupt_on, explicit_only=is_group
-                )
-                if woke and not is_group:
-                    # 文字已全部发出，仅剩末尾配图未发：私聊停发并备注配图
-                    self._save_unsent_note(umo_str, [], True)
+            if woke:
+                if not is_group:
+                    self._save_unsent_note(umo_str, pieces[i:], bool(image_comps))
                     return True
-                ok = await orig_send(core_context, session, MessageChain(chain=list(image_comps)))
-                if not ok:
-                    return False
+                rest_text = "\n".join(pieces[i:])
+                comps = ([*(prefix_comps if not sent_any_text else [])]) + [
+                    Plain(rest_text),
+                    *image_comps,
+                ]
+                res = await direct_send(core_context, session, MessageChain(chain=comps))
+                self._last_send_finish_ts[umo_str] = time.time()
+                logger.info(
+                    f"{LOG} 群聊主动消息被 @Bot/引用插话，已将剩余 {len(pieces) - i} 段合并收口发出"
+                )
+                return bool(res)
 
-            self._last_send_finish_ts[umo_str] = time.time()
-            return True
-        finally:
-            _IN_PROACTIVE_DISPATCH.reset(token)
+            chain_out = MessageChain(chain=([*(prefix_comps if i == 0 else [])] + [Plain(piece)]))
+            ok = await direct_send(core_context, session, chain_out)
+            if not ok:
+                return False
+            sent_any_text = True
+
+        # 所有文字段发完后，末尾图片作为最后一条发出
+        if image_comps:
+            d_img = pacer.compute_interval(image_comps[0], pace_ctx)
+            woke = await self._sleep_or_wakeup(
+                umo_str, d_img, interruptible=interrupt_on, explicit_only=is_group
+            )
+            if woke and not is_group:
+                self._save_unsent_note(umo_str, [], True)
+                return True
+            ok = await direct_send(core_context, session, MessageChain(chain=list(image_comps)))
+            if not ok:
+                return False
+
+        self._last_send_finish_ts[umo_str] = time.time()
+        return True
 
     @staticmethod
     def _safe_current_event() -> Any | None:
