@@ -286,5 +286,10 @@
     "type": "string",
     "hint": "仅外部兜底地址使用；一般留空。",
     "default": ""
+  },
+  "typing_input_status_link_enabled": {
+    "type": "bool",
+    "description": "私聊打字间隔期间发送「对方正在输入…」状态（联动 better_qq_chat 官方服务）",
+    "default": true
   }
 }

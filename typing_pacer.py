@@ -216,6 +216,7 @@ class TypingPacer:
                     "scale": scale,
                     "phase": pacer._read_phase_name(event),
                     "urgent": pacer._read_urgent(event),
+                    "event": event,
                 }
                 token = _PACE_CONTEXT.set(ctx)
                 try:
@@ -228,6 +229,29 @@ class TypingPacer:
                 ctx = _PACE_CONTEXT.get()
                 if pacer is None or not pacer._installed or ctx is None:
                     return await orig_calc(self_stage, comp)
+                try:
+                    # 可选联动：私聊打字等待开始前发一次「对方正在输入…」（官方服务 QQChatService，失败静默忽略）
+                    ev = ctx.get("event")
+                    if ev is not None and pacer._plugin._bool("typing_input_status_link_enabled", True):
+                        try:
+                            is_priv = ev.is_private_chat()
+                        except Exception:  # noqa: BLE001
+                            is_priv = False
+                        if is_priv:
+                            uid = str(ev.get_sender_id() or "")
+                            if uid:
+                                async def _fire() -> None:
+                                    try:
+                                        from .service_compat import require_service
+                                        svc = await require_service(pacer._plugin.context, "acceleratoryue/astrbot_plugin_better_qq_chat", "qq-chat", timeout=0)
+                                        if svc is not None and hasattr(svc, "send_typing_status"):
+                                            await svc.send_typing_status(uid, 1)
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                import asyncio as _aio
+                                _aio.create_task(_fire())
+                except Exception:  # noqa: BLE001
+                    pass
                 try:
                     return pacer.compute_interval(comp, ctx)
                 except Exception as exc:  # noqa: BLE001
