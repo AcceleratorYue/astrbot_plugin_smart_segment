@@ -1,37 +1,54 @@
 # -*- coding: utf-8 -*-
-"""拟人分段引擎 V6.1：结构感知 + 自适应段长 + 聊天软切 + 分级语义边界。
+"""拟人分段引擎 V8：硬边界骨架主权 + 方案选择题贝叶斯边际软切。
 
-设计依据（本地群聊语料，2026-12-15 重新统计；详见仓库 ``docs/DESIGN.md``）：
-
-1. **真人短消息为主，且句长变异极大**：清理引用/@ 后的 100,274 条真人消息
-   长度中位 9 字、P75 15、P90 25、P95 36、P99 76；但按"连续几条合起来"的
-   总长分桶，真人单条平均长度会随总长线性增长——总长 21–40 时单条约 12.6 字，
-   111–150 时约 46–58 字，151–220 时约 63–85 字。所以**不能用固定段长**，
-   段长目标要随文本总长缩放：``target ≈ 0.40 × 总长``（限 8~90 字）。
-2. **聊天吹水在逗号/分号/冒号处换气泡并省掉标点**：真人气泡 84% 不以任何标点
-   结尾，以「，；：」结尾仅 0.1%；连续多发时约 46% 的边界前一条没有句末标点、
-   后一条直接接文字。因此普通聊天允许在 `，；：` 处软切（切点处吃掉标点）。
-3. **语义边界分级**（V6.1）：`。！？!?` 与英文句点是硬句末，直接成条；`；：` 是强
-   语义点（并列/总分），累计够长就成条；`~ ～ … —` 是软收尾，够长才独立；逗号软切须经边界判定
-   过关（V7 起）——下一条以 `；：` 结尾时优先补完当前语义单元再断。
-4. **真正的问答/阐述长消息依靠结构与语义段落**：列表项、标题、表格行、代码块、
-   空行是硬语义边界；列表项的「标题 + 链接 + 正文」是一个语义单元，可以保留
-   换行；长句优先在句末（语义段落）断开；只有单个子句超过「段长目标 × 1.3」
-   时才继续按 `，；：` 软切。
-
-流程：
-1. ``protect()``   把 URL / 代码 / 引号 / 括号 / 小数缩写 / 列表编号 / 数字区间
-   替换成占位符，保证不会被误切；
-2. 结构感知：有列表/标题/表格/代码块时按结构切 unit（硬边界，不跨 unit 合并）；
-   其余按行（换行）切块；块内按句末切句、按 `，；：` 切子句；
-3. 自适应打包：把子句合并到「目标段长」；句末句子达到阈值才独立成条；
-   最后按段数上限合并（只在同一块内合并，不破坏结构边界）。
-
-段数上限：短回复保底 ``max_segments``（默认 3），长回复/结构化回复最多
-``max_segments_structured``（默认 16）；上限随总长 / 目标段长自然放大。
+核心原则（V8 重构，2026-12-28）：
+1. **硬边界决定骨架，永不合并**：
+   - 换行、结构化单元（列表项/标题/表格行/代码块）、句末 `。！？!?` 与英文句点、
+     省略号（`…` / `……` / 连续多个 `…` 整体 / `...`）、波浪号（`~` / `～`）均为硬边界。
+   - 任何两个硬边界切出的完整单元绝不会被合并进同一个气泡（废除 V6 `_cap_merge` 配额合并）。
+   - 省略号用贪婪整体匹配，绝不从 `……` 中间截断；且省略号带停顿含义，**永不合并**
+     （`呃……让我想想` → `呃……` / `让我想想`）。
+   - `~` 短前缀宽容：若 `~` 前正文不足 `tilde_merge_min_chars`（默认 5 字）且同行后面还有内容，
+     允许与下文连在同一气泡（`好耶~我们出发吧`）；否则在 `~` 后硬断。
+2. **保护规则原样保留**：`protect()` 遮蔽 URL/代码/引号/括号/英文缩写/列表编号/数字区间/时间比例/`&&…&&`。
+3. **软切只做「硬单元内部」的语义精修**：
+   - 软候选只取 `，` 与 `；`（顿号 `、` 与冒号 `：` 永不作为软切点）；
+   - 由 Jev 方案选择题（`choice`）给出候选切法方案概率分布，汇总成各切点的**贝叶斯边际支持率 `mA`**
+     （包含该切点的所有方案概率之和），`mA >= soft_threshold`（默认 0.50）才切；
+   - 单个硬单元内最多选 `max_cuts_per_unit` 个得分最高的软切点（默认 2 刀）；
+   - **无 Jev 分数（`soft_scores=None`）一律不做本地字数软切**，只按硬边界输出。
+4. **出站标点**：软切处吃掉切点软标点；硬句末标点原样保留，由 AstrBot 内置
+   `content_cleanup_rule` 在出站时统一清理末尾的 `。`（本引擎不删句末标点，也不改 `~`/`…`）。
 """
 
 from __future__ import annotations
+
+import re
+
+_PH = "\u0000"
+_PH_RE = re.compile(r"\u0000(\d+)\u0000")
+TRAIL_SOFT_STRIP = "，；：、,;: 　"
+_TRAIL_STRIP_CHARS = "，；：、,;: 　。！？~～…—.!?\t\n\r"
+_STRUCT_LIST_LINE_RE = re.compile(
+    r"^[ \t]*(?:\d{1,2}[.、)）](?!\d)[ \t]*|[（(]\d{1,2}[)）][ \t]*|[-*•](?:[ \t]+|(?=[^\d\s])))"
+)
+_SPACE_LIST_LINE_RE = re.compile(r"^[ \t]*(\d{1,2})[ \t]+[^\d\s]")
+_CN_LIST_LINE_RE = re.compile(
+    r"^[ \t]*(?:([一二三四五六七八九十]{1,2})[、.．)）]|[（(]([一二三四五六七八九十]{1,2})[)）])[ \t]*"
+)
+_INLINE_DOT_SEQ_RE = re.compile(
+    r"([：:。！？；;][ \t]*)(?<!\d)([1-9]\d?)(?=[.、)）](?!\d)[ \t]*[^\s\d。！？；;])"
+)
+_INLINE_SP_SEQ_RE = re.compile(
+    r"([：:。！？；;][ \t]*)(?<!\d)([1-9]\d?)(?=[ \t]+[^\d\s\u0000，。！？；;：:]{1,12}[：:])"
+)
+_HEADING_RE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+\S")
+_TABLE_RE = re.compile(r"(?m)^[ \t]*\|.*\|[ \t]*$")
+_BLANK_RE = re.compile(r"\n[ \t]*\n+")
+
+_CLOSER_CHARS = "”’」』）)】》〕］｝\"]}"
+TAIL_CHARS = "”’」』）)】》〕］｝\"]}"
+
 
 import math
 import re
@@ -140,60 +157,6 @@ def restore(text, spans):
     return text.replace(_PH, "")
 
 
-# ---------------------------------------------------------------- 句末扫描
-
-SENT_END = re.compile(
-    r"[。！？]+"
-    r"|[!?]+(?=\s|$|[\u4e00-\u9fff])"
-    r"|(?<![0-9A-Za-z])[~～]+(?![0-9A-Za-z])"
-    r"|[—]{2,}"
-    r"|[…]+|[.]{3,}"
-    r"|\.(?=\s|$)|\.(?=[A-Z\u4e00-\u9fff])"
-)
-
-TAIL_CHARS = "”’」』）)】》〕］｝\"]}"
-QUOTE_CLOSERS = "”’」』"
-
-# 软切点：中文从句标点。真人在这些位置直接换气泡并省掉标点（语料里气泡以
-# 「，；：」结尾的仅 0.1%）；顿号「、」不切——它是枚举内部连接
-# （配口型、PhysBone、表情菜单…），语料里以顿号结尾的气泡只有 1/23767。
-SOFT_END = re.compile(r"[，；：]")
-# 软切点被吃掉后，用于清理气泡末尾残留标点的集合（顿号只清不切）。
-SOFT_STRIP = "，；：、,;: \t"
-
-# 句末标点：真人聊天里这些位置基本都会换气泡（即使总长很短）。
-SENT_TAIL = "。！？~～…—"
-# 句末闭合引号/括号也视为句末尾缀。
-SENT_PUNCT = SENT_TAIL + "”’」』）)】》"
-
-# 起首的极短语气/拟声词（如「唔……」「嗯！」），单独成条更自然。
-_INTERJECTION_ELLIPSIS_RE = re.compile(
-    r"^[唔嗯啊诶唉哦哈咦呵哎额呃噢喔嘿嗐]{1,3}(?:……|…{2,})"
-)
-INTERJECTION_RE = re.compile(r"^[唔嗯啊诶唉哦哈咦呵哎额呃噢喔嘿嗐]{1,2}(?:……|…|。|！|？|，|~|～)?$")
-
-# 结构元素（问答/阐述类长消息）：列表项 / 标题 / 表格 / 代码块。
-_STRUCT_LIST_LINE_RE = re.compile(
-    r"^[ \t]*(?:\d{1,2}[.、)）](?!\d)[ \t]*|[（(]\d{1,2}[)）][ \t]*|[-*•](?:[ \t]+|(?=[^\d\s])))"
-)
-# 空格编号（如 "1 立意：..."、"2 析爆火：..."）：仅当全文形成 1, 2, ... 序列时才算列表项，
-# 避免把 "30 项榜单..." / "24 小时的趋势..." 误判为分点。
-_SPACE_LIST_LINE_RE = re.compile(r"^[ \t]*(\d{1,2})[ \t]+[^\d\s]")
-# 中文数字编号（如 "一、香巴拉..." / "（一）..."）：同样需成对/序列出现才算。
-_CN_LIST_LINE_RE = re.compile(
-    r"^[ \t]*(?:([一二三四五六七八九十]{1,2})[、.．)）]|[（(]([一二三四五六七八九十]{1,2})[)）])[ \t]*"
-)
-# 行内连续编号（模型在冒号或句末后未换行直接写 "：1 立意：... 2 析爆火：..." / "：1. ... 2. ..."）
-_INLINE_DOT_SEQ_RE = re.compile(
-    r"([：:。！？；;][ \t]*)(?<!\d)([1-9]\d?)(?=[.、)）](?!\d)[ \t]*[^\s\d。！？；;])"
-)
-_INLINE_SP_SEQ_RE = re.compile(
-    r"([：:。！？；;][ \t]*)(?<!\d)([1-9]\d?)(?=[ \t]+[^\d\s\u0000，。！？；;：:]{1,12}[：:])"
-)
-_HEADING_RE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+\S")
-_TABLE_RE = re.compile(r"(?m)^[ \t]*\|.*\|[ \t]*$")
-_BLANK_RE = re.compile(r"\n[ \t]*\n+")
-
 
 def _valid_space_list_nums(lines):
     """返回行首空格编号里构成 1, 2, ... 序列的编号集合。"""
@@ -297,88 +260,6 @@ def _normalize_inline_lists(masked, spans):
     return out
 
 
-def _ends_with_sentence(text):
-    """判断片段是否以句末标点（含“。”/「！」等带引号结尾）收尾。"""
-    t = text.rstrip()
-    if not t:
-        return False
-    if t[-1] in SENT_TAIL:
-        return True
-    return len(t) >= 2 and t[-1] in QUOTE_CLOSERS and t[-2] in SENT_TAIL
-
-
-def _cut_kind(match_text):
-    """把 SENT_END 命中的标点串分成 hard（。！？!? / 英文句点）或 soft（~ ～ … — / ...）。"""
-    t = (match_text or "").strip()
-    if not t:
-        return "soft"
-    if t == "." or any(ch in "。！？" for ch in t):
-        return "hard"
-    if all(ch in "!?" for ch in t):
-        return "hard"
-    return "soft"
-
-
-def _find_cuts(masked, spans=None):
-    """在遮蔽文本上找句末切点，返回 [(结束下标, 边界类型)]；类型为 hard 或 soft。"""
-    cuts = {}  # end -> kind
-    for match in SENT_END.finditer(masked):
-        end = match.end()
-        while end < len(masked):
-            ch = masked[end]
-            if ch in TAIL_CHARS:
-                end += 1
-            elif ch == _PH:
-                nxt = masked.find(_PH, end + 1)
-                if nxt == -1:
-                    break
-                idx = int(masked[end + 1 : nxt]) if spans else -1
-                orig = spans[idx] if 0 <= idx < len(spans) else ""
-                # 句末后紧跟的括号注/颜文字/语义标记算句尾一部分（好。（笑）、好。&&meme:…&&）；
-                # URL、行内代码、引文、时间（~22:56）等不吞进来，避免把切点挪到片段后面
-                if orig.startswith(("（", "(", "&&")):
-                    end = nxt + 1
-                else:
-                    break
-            else:
-                break
-        kind = _cut_kind(match.group(0))
-        prev = cuts.get(end)
-        cuts[end] = "hard" if (kind == "hard" or prev == "hard") else (prev or kind)
-
-    # 被 protect() 整段遮蔽的引文若自身以句末标点收尾（如「“快睡吧。”明天再聊」），
-    # 允许在引号闭合处之后断开，既不拆开引号本身，也不把引文后文粘成一整条。
-    if spans:
-        for match in _PH_RE.finditer(masked):
-            orig = spans[int(match.group(1))]
-            if len(orig) >= 4 and orig[-1] in QUOTE_CLOSERS and orig[-2] in SENT_TAIL:
-                end = match.end()
-                nxt = masked[end : end + 1]
-                if not nxt or nxt not in "，、；：”’」』）)】》〕］｝\"]}" + SENT_TAIL:
-                    kind = _cut_kind(orig[-2])
-                    prev = cuts.get(end)
-                    cuts[end] = "hard" if (kind == "hard" or prev == "hard") else (prev or kind)
-
-    return sorted(cuts.items())
-
-
-def find_cuts(masked, spans=None):
-    """在遮蔽文本上找句末切点，返回每段结束下标。"""
-    return [end for end, _ in _find_cuts(masked, spans=spans)]
-
-
-# ---------------------------------------------------------------- 自适应参数
-
-
-def _clamp(value, low, high):
-    return max(low, min(high, value))
-
-
-def target_for(total, *, ratio=0.40, target_min=8, target_max=90):
-    """目标段长：随总长线性缩放（真人语料：总长 21–40 → ~12–17 字，151–220 → ~63–85 字）。"""
-    return int(_clamp(round(total * ratio), target_min, target_max))
-
-
 def is_structured(text):
     """是否带问答/阐述类结构：列表项 / 空格编号序列 / 中文编号序列 / 标题 / 表格 / 代码块。"""
     if "```" in text or _HEADING_RE.search(text) or _TABLE_RE.search(text):
@@ -403,87 +284,6 @@ def is_structured_text(text):
     if normed == masked:
         return False
     return is_structured(restore(normed, spans))
-
-
-def _split_by_cuts(masked, spans):
-    """按句末切块（遮蔽文本），返回 [(遮蔽片段, 该块结尾类型 hard/soft/"")]。"""
-    out, prev = [], 0
-    for end, kind in _find_cuts(masked, spans=spans):
-        piece = masked[prev:end]
-        prev = end
-        if piece.strip():
-            out.append((piece, kind))
-    if masked[prev:].strip():
-        out.append((masked[prev:], ""))
-    return out
-
-
-def _split_clauses(masked_piece):
-    """按 `，；：` 切子句（标点跟随左子句），不拆换行。"""
-    parts, start = [], 0
-    for m in SOFT_END.finditer(masked_piece):
-        parts.append(masked_piece[start : m.end()])
-        start = m.end()
-    if masked_piece[start:]:
-        parts.append(masked_piece[start:])
-    return parts or [masked_piece]
-
-
-_HARD_SENT_CHARS = "。！？!?"
-_CLOSER_CHARS = "”’」』）)】》〕］｝\"]}"
-
-
-def _sentence_kind(text):
-    """子句/句尾的边界类型（供打包时决定是否成条）。
-
-    - ``hard``：`。！？!?` 或英文句点 → 句子结束，直接成条，不再并入下一句；
-    - ``soft``：`~ ～ … —` → 语气收尾，够长（≥ sentence_flush）或语气省略号才独立；
-    - ``strong``：`；：` → 并列/总分语义点，缓冲达到 sentence_flush 就独立；
-    - ``weak``：`，` → 只用于凑段长，不主动成条；
-    - ``""``：无标点（句子/行尾）。
-    """
-    t = (text or "").rstrip()
-    while t and t[-1] in _CLOSER_CHARS:
-        t = t[:-1].rstrip()
-    if not t:
-        return ""
-    if t.endswith("..."):
-        return "soft"
-    ch = t[-1]
-    if ch in _HARD_SENT_CHARS or ch == ".":
-        return "hard"
-    if ch in "~～…—":
-        return "soft"
-    if ch in "；：":
-        return "strong"
-    if ch in "，":
-        return "weak"
-    return ""
-
-
-def _line_clauses(masked_piece, spans):
-    """一块文本（行或结构化 unit）→ [[还原后文本, 边界类型], ...]。
-
-    块内先按句末切句；句内再按 `，；：` 切子句；每条子句带上自己的结尾类型
-    （weak/strong/soft/hard/""），供打包时决定是否成条。
-    非末块直接用切点类型（hard/soft，来自命中的句末标点），即使句末后面还挂着
-    括号注/语义标记（如「好。（笑）」「好。&&meme:…&&」）也按句末处理。
-    """
-    chunks = _split_by_cuts(masked_piece, spans)
-    items = []
-    for ci, (ch, chunk_kind) in enumerate(chunks):
-        parts = _split_clauses(ch)
-        restored = [restore(p, spans).strip() for p in parts]
-        restored = [r for r in restored if r]
-        for k, r in enumerate(restored):
-            if k == len(restored) - 1:
-                kind = chunk_kind if chunk_kind else _sentence_kind(r)
-            else:
-                kind = _sentence_kind(r)
-                if kind not in ("weak", "strong"):
-                    kind = "weak"
-            items.append([r, kind])
-    return items
 
 
 def _structure_units(masked_text, spans=None):
@@ -522,293 +322,348 @@ def _structure_units(masked_text, spans=None):
             units.append("\n".join(cur))
     return units
 
-
-def _merge_pair(a, b):
-    """段数上限触发合并时的连接：尽量补回被吃掉的标点，不硬拼成病句。"""
-    la = a.rstrip()[-1:] if a.strip() else ""
-    lb = b.lstrip()[:1] if b.strip() else ""
-    if la and (la in SENT_PUNCT or la in "，；：、"):
-        return a + b
-    if lb and lb in "，。！？；：、":
-        return a + b
-    return a + "，" + b
-
-
-# V7 保守本地软边界准入阈值（只在无 Jev 分数时生效；绝不按 target 凑字数切）
-FALLBACK_SEMI_MIN_LEFT = 18      # 分号「；」左侧正文至少 18 字才视为本地并列强停顿过关
-FALLBACK_TILDE_MIN_LEFT = 12     # 波浪/省略号收尾左侧正文至少 12 字（或开头感叹省略号独立单元）
-FALLBACK_COMMA_MIN_LEFT = 45     # 普通逗号「，」仅在长流水句累计正文 >=45 字时才兜底过关
-MIN_SOFT_BUBBLE_CHARS = 4        # 切出的软气泡正文至少 4 字（防极短碎渣泡）
-
-_TRAIL_SOFT_CHARS = "，；：、,;:  \t~～…—。！？.!?"
-
-
 def _body_len(text: str) -> int:
     """正文有效字数（去掉首尾软/硬标点与空白后）。"""
-    return len(str(text or "").strip().strip(_TRAIL_SOFT_CHARS).strip())
+    return len(str(text or "").strip().strip(_TRAIL_STRIP_CHARS).strip())
 
 
-def _is_interj_soft_tail(text: str) -> bool:
-    """是否属于开头感叹省略号语气单元（如「唔……」，本身独立成泡自然）。"""
-    return bool(_INTERJECTION_ELLIPSIS_RE.match(str(text or "").strip()))
 
 
-def _approved_soft_boundaries(items, *, jev_threshold=0.82, scores):
-    """V7 严格 Jev 软边界准入集合（下标 i 表示「在第 i 个子句后断」）。
+ENGINE_VERSION = "v8.0-bma-plans-20261228"
 
-    仅当 `scores` 不为 None 时调用（`scores` 为 `{}` 也表示 Jev 模式生效）：
-    - 该边界必须**有 Jev 分数且 `>= jev_threshold`** 才过关；未评到的下标一律不过关；
-    - 左泡正文至少 `MIN_SOFT_BUBBLE_CHARS` 字（开头感叹省略号语气单元除外），右侧非空。
-    """
-    approved = set()
-    for i in range(len(items) - 1):
-        _t, kind = items[i]
-        if kind not in ("soft", "strong", "weak"):
+# ---------------------------------------------------------------- V8 硬边界扫描
+
+# 省略号：连续任意个全角 … 整体吞并，或连续 >=3 个半角点整体吞并（绝不从 …… 中间劈开）
+_ELLIPSIS_RE = re.compile(r"…+|\.{3,}")
+# 句末硬标点：。！？（连续） / 英文 !?（后接空白/行尾/中文） / 英文句点 .（后接空白/行尾/大写或中文）
+_HARD_PUNCT_RE = re.compile(
+    r"[。！？]+"
+    r"|[!?]+(?=\s|$|[\u4e00-\u9fff])"
+    r"|\.(?=\s|$)|\.(?=[A-Z\u4e00-\u9fff])"
+)
+# 波浪号：前后都不是数字/字母（避免 1~3、abc~def）；占位符区域在扫描时已替换为等长 'Z'
+_TILDE_RE = re.compile(r"(?<![0-9A-Za-z~～])[~～]+(?![0-9A-Za-z])")
+
+# 软切点仅限逗号与分号：顿号（枚举内部）与冒号（总分/解释引导）永不作为软切点
+SOFT_PUNCT_RE = re.compile(r"[，；]")
+SOFT_END = SOFT_PUNCT_RE
+SOFT_STRIP = TRAIL_SOFT_STRIP
+SENT_TAIL = "。！？~～…"
+
+# 从属连词开头的分句：主句承接前不得在该逗号处软切（语言学结构护栏，非字数规则）
+CLAUSE_STARTERS = (
+    "如果", "只要", "只有", "因为", "由于", "虽然",
+    "即使", "即便", "尽管", "一旦", "要是", "倘若", "假使",
+)
+_SENT_SPLIT_RE = re.compile(r"[。！？!?]")
+
+
+def _is_subordinate_clause(left_prefix: str) -> bool:
+    """判断「当前句开头到该切点前」的分句是否由从属连词起头。"""
+    tail = _SENT_SPLIT_RE.split(str(left_prefix or ""))[-1].strip()
+    return tail.startswith(CLAUSE_STARTERS)
+
+
+def _placeholder_spans(masked: str) -> list[tuple[int, int]]:
+    return [(m.start(), m.end()) for m in re.finditer(r"\u0000\d+\u0000", masked)]
+
+
+def _in_spans(pos: int, spans_pos: list[tuple[int, int]]) -> bool:
+    return any(a <= pos < b for a, b in spans_pos)
+
+
+def _scan_hard_ends_masked(masked: str, spans: list[str]) -> list[tuple[int, str]]:
+    """在遮蔽文本上找硬句末切点，返回排序去重后的 [(end_pos, kind)]，kind 为 'hard' 或 'tilde'。"""
+    # 把 \x00N\x00 占位符替换为等长 'Z'，避免 `~` 后紧跟 URL/时间/数字占位符时正则误判前后非数字
+    safe_mask = re.sub(r"\u0000\d+\u0000", lambda m: "Z" * len(m.group(0)), masked)
+    events: list[tuple[int, int, str]] = []  # (start, end, kind)
+
+    ell_spans: list[tuple[int, int]] = []
+    for m in _ELLIPSIS_RE.finditer(safe_mask):
+        events.append((m.start(), m.end(), "hard"))
+        ell_spans.append((m.start(), m.end()))
+    for m in _HARD_PUNCT_RE.finditer(safe_mask):
+        if any(s <= m.start() < e for s, e in ell_spans):
             continue
-        sc = scores.get(i)
-        if sc is None or sc < jev_threshold:
-            continue
-        left_text = "".join(t for t, _ in items[: i + 1])
-        if not _is_interj_soft_tail(left_text) and _body_len(left_text) < MIN_SOFT_BUBBLE_CHARS:
-            continue
-        approved.add(i)
-    return approved
+        events.append((m.start(), m.end(), "hard"))
+    for m in _TILDE_RE.finditer(safe_mask):
+        events.append((m.start(), m.end(), "tilde"))
 
-
-def _local_boundary_ok(kind_prev: str, prev_text: str, cur_buf: str, next_text: str) -> bool:
-    """V7 无 Jev 分数时的保守本地动态准入（按「当前气泡 buf」判断，绝不按行首累计）。"""
-    if kind_prev not in ("soft", "strong", "weak"):
-        return False
-    buf_len = _body_len(cur_buf)
-    rest_len = _body_len(next_text)
-    if kind_prev == "weak":
-        # 普通逗号：只在当前气泡已累积 >=45 字的长流水句里兜底切一刀，且右侧剩余内容完整
-        return buf_len >= FALLBACK_COMMA_MIN_LEFT and rest_len >= 6
-    if kind_prev == "strong":
-        t_stripped = str(prev_text or "").rstrip().rstrip(_CLOSER_CHARS).strip()
-        if not t_stripped.endswith("；"):
-            # 冒号「：」常引出解释（原因：解释），不在本地规则下无条件切开
-            return False
-        return buf_len >= FALLBACK_SEMI_MIN_LEFT and rest_len >= 5
-    # soft（~ ～ … —）：语气收尾，开头感叹省略号本身是完整语气单元；其余需当前泡正文 >=12 字
-    if _is_interj_soft_tail(cur_buf):
-        return True
-    return buf_len >= FALLBACK_TILDE_MIN_LEFT and rest_len >= 4
-
-
-def _pack_line_items(
-    items,
-    *,
-    target,
-    max_len,
-    sentence_flush,
-    structured=False,
-    soft_scores=None,
-    jev_threshold=0.82,
-    jev_veto=0.35,
-):
-    """同一行/unit 内的子句打包成 raw bubbles（保留原始标点，末尾统一清理）。
-
-    V7 语义准入规则（普通聊天 ``structured=False``）：
-    - 硬句末（`。！？!?`/句点）自然独立成条（换行与结构边界由上层处理）；
-    - **所有软边界一律实行准入制**：
-      - `soft_scores is not None`（Jev 模式）：只看 `_approved_soft_boundaries`（分数 >= jev_threshold）；
-      - `soft_scores is None`（降级模式）：按当前气泡累计正文走 `_local_boundary_ok` 保守准入；
-      - `target` / `max_len` 不再驱动普通聊天的软切触发（杜绝凑字数硬切与「Jev 不赞成也切」）。
-
-    结构化单元（``structured=True``）：保持原有分点语义单元保护逻辑不变。
-    """
-    if not structured:
-        approved = (
-            _approved_soft_boundaries(items, scores=soft_scores, jev_threshold=jev_threshold)
-            if soft_scores is not None
-            else None
-        )
-        remaining_after = [0] * len(items)
-        run_sum = 0
-        for k in range(len(items) - 1, -1, -1):
-            run_sum += _body_len(items[k][0])
-            remaining_after[k] = run_sum
-
-        bubbles, buf = [], ""
-        for idx, (text, kind) in enumerate(items):
-            if not buf:
-                buf = text
-            else:
-                bidx = idx - 1
-                prev_kind = items[bidx][1]
-                if approved is not None:
-                    can_cut = bidx in approved
-                else:
-                    rest_txt = "".join(t for t, _ in items[idx:])
-                    can_cut = _local_boundary_ok(prev_kind, items[bidx][0], buf, rest_txt)
-                if can_cut:
-                    bubbles.append(buf)
-                    buf = text
-                else:
-                    buf += text
-            if kind == "hard" and buf:
-                bubbles.append(buf)
-                buf = ""
-        if buf.strip():
-            bubbles.append(buf)
-        return bubbles
-
-    # ---- 结构化单元路径（保持原有语义单元保护行为）----
-    structured_flush = max(sentence_flush, int(round(target * 0.60)))
-    bubbles, buf = [], ""
-    prev_kind = ""
-    for idx, (text, kind) in enumerate(items):
-        if not buf:
-            buf = text
+    events.sort(key=lambda x: (x[0], x[1]))
+    # 紧邻或重叠的句末串（如 ！？、。……、~…）合并为一个切点，省略号/句点优先于波浪号
+    merged: list[tuple[int, int, str]] = []
+    for s, e, k in events:
+        if merged and s <= merged[-1][1]:
+            ps, pe, pk = merged[-1]
+            merged[-1] = (ps, max(pe, e), "hard" if ("hard" in (pk, k)) else "tilde")
         else:
-            blen = len(buf.rstrip())
-            clen = len(text)
-            flush = blen >= target or blen + clen > max_len
-            if flush:
-                bubbles.append(buf)
-                buf = text
+            merged.append((s, e, k))
+
+    out: list[tuple[int, str]] = []
+    ph_spans = _placeholder_spans(masked)
+    for s, e, k in merged:
+        end = e
+        while end < len(masked) and masked[end] in TAIL_CHARS:
+            end += 1
+        # 句末后紧跟括号注/颜文字/meme 标记（如「好。（笑）」「好。&&meme:…&&」）并入本句，不拆到下一泡
+        while end < len(masked) and masked[end] == _PH:
+            nxt = masked.find(_PH, end + 1)
+            if nxt == -1:
+                break
+            idx_str = masked[end + 1 : nxt]
+            if not idx_str.isdigit():
+                break
+            orig = spans[int(idx_str)] if int(idx_str) < len(spans) else ""
+            if orig.startswith(("（", "(", "&&")):
+                end = nxt + 1
             else:
-                buf += text
-        prev_kind = kind
-        if kind in ("hard", "soft", "strong") and buf:
-            tail = buf.rstrip()
-            if len(tail) >= structured_flush:
-                bubbles.append(buf)
-                buf = ""
-                prev_kind = ""
-    if buf.strip():
-        bubbles.append(buf)
-    return bubbles
+                break
+        out.append((end, k))
+    # 去重（不同正则可能在同一 end 收敛）
+    dedup: dict[int, str] = {}
+    for end, k in out:
+        if end in dedup and dedup[end] == "hard":
+            continue
+        dedup[end] = k
+    return sorted(dedup.items())
 
 
-def _cap_merge(items, limit, *, allow_cross_group=True):
-    """段数上限：优先在同一块/unit 内合并最短的相邻段，不破坏结构边界。"""
-    while len(items) > limit:
-        same = [i for i in range(len(items) - 1) if items[i][1] == items[i + 1][1]]
-        pool = same or (list(range(len(items) - 1)) if allow_cross_group else [])
-        if not pool:
-            break
-        i = min(pool, key=lambda k: len(items[k][0]) + len(items[k + 1][0]))
-        items[i] = (_merge_pair(items[i][0], items[i + 1][0]), items[i][1])
-        del items[i + 1]
-    return items
+def _line_hard_units(masked_line: str, spans: list[str], tilde_merge_min_chars: int) -> list[str]:
+    """一行普通文本 → 硬边界单元列表（含 ~ 短前缀同行合并，绝不跨行合并）。"""
+    cuts = _scan_hard_ends_masked(masked_line, spans)
+    prev = 0
+    pieces: list[str] = []
+    for end, _kind in cuts:
+        seg = masked_line[prev:end]
+        prev = end
+        if seg.strip():
+            pieces.append(seg)
+    if masked_line[prev:].strip():
+        pieces.append(masked_line[prev:])
+    if not pieces:
+        return []
+
+    merged: list[str] = []
+    i = 0
+    while i < len(pieces):
+        cur = pieces[i]
+        while i + 1 < len(pieces):
+            rest_cur = restore(cur, spans).strip()
+            # 当前片段以 ~ 或 ～ 结尾且前面正文 < 阈值 → 允许与同行下一段连发（保留中间的 ~ 原字符）
+            if not rest_cur.endswith(("~", "～")) or _body_len(rest_cur) >= tilde_merge_min_chars:
+                break
+            i += 1
+            cur = cur + pieces[i]
+        merged.append(restore(cur, spans).strip())
+        i += 1
+    return [m for m in merged if m]
 
 
-def segment(
-    text,
+def split_hard_units(
+    text: str,
     *,
-    ratio=0.40,
-    target_min=8,
-    target_max=90,
-    max_ratio=1.3,
-    sentence_ratio=0.5,
-    cap_min=3,
-    cap_max=16,
-    structured_enabled=True,
-    soft_scores=None,
-    soft_scores_by_line=None,
-    jev_threshold=0.82,
-    jev_veto=0.35,
-):
-    """把一段回复切成若干条消息。
+    tilde_merge_min_chars: int = 5,
+    structured_enabled: bool = True,
+) -> list[dict]:
+    """把原始回复拆成带类型标签的硬单元列表。
 
-    Args:
-        text: 原始回复文本。
-        ratio: 目标段长系数（目标 ≈ 总长 × ratio，限 target_min~target_max）。
-        target_min: 目标段长下限（字）。
-        target_max: 目标段长上限（字）。
-        max_ratio: 单段硬上限系数（max_len = max(32, 目标 × max_ratio)）。
-        sentence_ratio: 强语义点/软收尾成条阈值系数（限 5~24 字）。
-        cap_min: 短回复保底段数上限（默认 3）。
-        cap_max: 长回复/结构化回复最多段数（默认 16）。
-        structured_enabled: 是否启用结构感知（列表/标题/表格/代码块边界）。
-        soft_scores: 可选的 Jev 软边界打分字典（单行聊天按子句下标 ``{idx: prob}``）。
-        jev_threshold: Jev 高置信直接成条阈值（0~1）。
-        jev_veto: Jev 强关联禁止切断阈值（0~1）。
-
-    Returns:
-        分段列表；空输入返回空列表。
+    返回每项 ``{"text": str, "line": int, "group": str}``：
+    - 普通文本 ``group == "chat"``：按换行与硬句末切分，单元之间永不合并；
+    - 结构化单元 ``group == "struct"``：列表项/标题/表格行/代码块各自为完整语义单元，单元内句号不拆散。
     """
     stripped = str(text or "").strip().replace("\r\n", "\n").replace("\r", "\n")
     if not stripped:
         return []
 
-    total = len(stripped)
-    target = target_for(total, ratio=ratio, target_min=target_min, target_max=target_max)
-    max_len = max(32, int(round(target * max_ratio)))
-    sentence_flush = int(_clamp(round(target * sentence_ratio), 5, 24))
+    masked_all, spans = protect(stripped)
+    masked_all = _normalize_inline_lists(masked_all, spans)
+    restored_all = restore(masked_all, spans)
+    structured = bool(structured_enabled and is_structured(restored_all))
 
-    masked, spans = protect(stripped)
-    if structured_enabled:
-        masked = _normalize_inline_lists(masked, spans)
-        structured = is_structured(restore(masked, spans))
-    else:
-        structured = False
-
-    items = []  # (raw_bubble, group_id)
-
+    out: list[dict] = []
     if structured:
-        for gi, unit_masked in enumerate(_structure_units(masked, spans)):
-            clauses = _line_clauses(unit_masked, spans)
-            if not clauses:
-                continue
-            for bubble in _pack_line_items(
-                clauses,
-                target=target,
-                max_len=max_len,
-                sentence_flush=sentence_flush,
-                structured=True,
-            ):
-                items.append((bubble, gi))
-        # 结构边界不跨 unit 合并；只有 unit 数本身超过上限时才跨 unit
-        items = _cap_merge(items, cap_max, allow_cross_group=len({g for _, g in items}) > cap_max)
-    else:
-        # 聊天：换行是硬边界（每个非空行独立打包）；行内按句末 + 软标点切
-        lines = [ln for ln in masked.split("\n") if ln.strip()]
-        for gi, line in enumerate(lines):
-            clauses = _line_clauses(line, spans)
-            if not clauses:
-                continue
-            if soft_scores_by_line is not None:
-                # 多行逐行分数映射：某行值为 dict（含空 dict）表示 Jev 已评估该行；为 None 表示该行降级
-                line_scores = soft_scores_by_line[gi] if gi < len(soft_scores_by_line) else {}
-            else:
-                line_scores = soft_scores if len(lines) == 1 else None
-            for bubble in _pack_line_items(
-                clauses,
-                target=target,
-                max_len=max_len,
-                sentence_flush=sentence_flush,
-                structured=False,
-                soft_scores=line_scores,
-                jev_threshold=jev_threshold,
-                jev_veto=jev_veto,
-            ):
-                items.append((bubble, gi))
-        limit = int(_clamp(math.ceil(total / max(1, target * 0.9)), cap_min, cap_max))
-        items = _cap_merge(items, limit, allow_cross_group=True)
+        units_m = _structure_units(masked_all, spans)
+        for ui, um in enumerate(units_m):
+            # 结构单元内部按换行拆非列表连续行？不：列表项内「标题+链接+正文」需要保留为一个 unit，
+            # 与既有行为一致，整块作为一个结构化硬单元，绝不与其他单元合并。
+            u_text = restore(um, spans).strip()
+            if u_text:
+                out.append({"text": u_text, "line": ui, "group": "struct"})
+        return out
 
-    out = []
-    for bubble, _ in items:
-        bubble = bubble.strip().rstrip(SOFT_STRIP).strip()
-        if bubble:
-            out.append(bubble)
+    lines = [ln for ln in masked_all.split("\n") if ln.strip()]
+    for li, ln in enumerate(lines):
+        for piece in _line_hard_units(ln, spans, tilde_merge_min_chars):
+            out.append({"text": piece, "line": li, "group": "chat"})
+    return out
+
+
+# ---------------------------------------------------------------- 软候选与软切应用
+
+MIN_CLAUSE_BODY_CHARS = 2
+
+
+def extract_soft_candidates(
+    text: str,
+    *,
+    tilde_merge_min_chars: int = 5,
+    structured_enabled: bool = True,
+) -> tuple[list[dict], list[dict]]:
+    """提取硬单元列表与单元内软候选列表（供 Jev 方案题构造与规则重放共用）。
+
+    软候选仅含 `，` 和 `；`，跳过受保护占位符内部，过滤左右 <2 字正文残渣与从属连词未闭合分句。
+    每个候选项字段：
+      ``idx``（全局序号）、``unit_idx``、``clause_end``（在该硬单元所有软标点切缝中的序号 0..m-1）、
+      ``punct``、``left_clause``、``right_clause``、``full_left``、``full_right``、``unit_text``。
+    """
+    hunits = split_hard_units(
+        text,
+        tilde_merge_min_chars=tilde_merge_min_chars,
+        structured_enabled=structured_enabled,
+    )
+    cands: list[dict] = []
+    for ui, u in enumerate(hunits):
+        if u.get("group") == "struct":
+            continue
+        utext = u["text"]
+        masked, spans = protect(utext)
+        ph_spans = _placeholder_spans(masked)
+        ms = [
+            m for m in SOFT_PUNCT_RE.finditer(masked)
+            if not _in_spans(m.start(), ph_spans)
+        ]
+        if not ms:
+            continue
+        bounds = [0] + [m.end() for m in ms] + [len(masked)]
+        clauses = [
+            restore(masked[bounds[k]:bounds[k + 1]], spans).strip()
+            for k in range(len(bounds) - 1)
+        ]
+        for ci, m in enumerate(ms):
+            left_clause = clauses[ci]
+            right_clause = clauses[ci + 1] if ci + 1 < len(clauses) else ""
+            full_left = restore(masked[: m.end()], spans).strip()
+            full_right = restore(masked[m.end():], spans).strip()
+            # 长度安全护栏：切点左侧与紧邻右侧子句正文均 >=2 字，绝不切出单字残渣
+            if _body_len(full_left) < MIN_CLAUSE_BODY_CHARS or _body_len(right_clause) < MIN_CLAUSE_BODY_CHARS:
+                continue
+            # 从属连词护栏：「如果…」「因为…」「只要…」等从句在句内未被主句收束前不硬拆
+            if _is_subordinate_clause(full_left):
+                continue
+            cands.append(dict(
+                idx=len(cands),
+                unit_idx=ui,
+                clause_end=ci,  # 在第 ci 个子句（0-based）后断
+                punct=m.group(0),
+                left_clause=left_clause,
+                right_clause=right_clause,
+                full_left=full_left,
+                full_right=full_right,
+                unit_text=utext,
+            ))
+    return hunits, cands
+
+
+def _cut_unit_at_clauses(unit_text: str, clause_ends: list[int]) -> list[str]:
+    """把硬单元内部按给定的软标点切缝下标切开（软切点吃掉软标点，句末原标点保留）。"""
+    masked, spans = protect(unit_text)
+    ph_spans = _placeholder_spans(masked)
+    ms = [
+        m for m in SOFT_PUNCT_RE.finditer(masked)
+        if not _in_spans(m.start(), ph_spans)
+    ]
+    bounds = [0] + [m.end() for m in ms] + [len(masked)]
+    out: list[str] = []
+    prev = 0
+    for ce in sorted(set(int(x) for x in clause_ends)):
+        if ce < prev:
+            continue
+        seg = restore(masked[bounds[prev]:bounds[ce + 1]], spans).strip()
+        clean_seg = seg.rstrip(SOFT_STRIP).strip()
+        if clean_seg:
+            out.append(clean_seg)
+        prev = ce + 1
+    tail = restore(masked[bounds[prev]:], spans).strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def segment(
+    text: str,
+    *,
+    soft_scores: dict[int, float] | None = None,
+    soft_threshold: float = 0.50,
+    max_cuts_per_unit: int = 2,
+    tilde_merge_min_chars: int = 5,
+    structured_enabled: bool = True,
+    **_legacy_kwargs,
+) -> list[str]:
+    """V8 分段主入口（纯函数，不做任何网络调用）。
+
+    Args:
+        text: 原始回复文本。
+        soft_scores: 候选软切点的贝叶斯边际支持率映射 ``{candidate_idx: mA}``（来自 Jev 方案题）。
+            若为 ``None``（Jev 未开启/超时/异常/未返回），**只做硬边界切分，绝不做本地软切**。
+        soft_threshold: 软切边际支持率门槛（默认 0.50，即过半方案赞成在此下刀）。
+        max_cuts_per_unit: 单个硬单元内允许采纳的最大软切刀数（默认 2），防止长句内被切得过碎。
+            结构化单元（列表项/标题/表格行）内部一律不做软切，保持每点一个完整气泡。
+        tilde_merge_min_chars: `~` 前正文不足该字数时允许与同行下文合并（默认 5，0 表示关闭合并）。
+        structured_enabled: 是否启用列表/标题/表格/代码块结构单元识别。
+
+    Returns:
+        切好的气泡文本列表（软切处不带逗号分号；句末 `。` 等保留给出站清理规则处理）。
+    """
+    hunits = split_hard_units(
+        text,
+        tilde_merge_min_chars=tilde_merge_min_chars,
+        structured_enabled=structured_enabled,
+    )
+    if not hunits:
+        return []
+
+    scores = dict(soft_scores) if isinstance(soft_scores, dict) else None
+    _, cands = extract_soft_candidates(
+        text,
+        tilde_merge_min_chars=tilde_merge_min_chars,
+        structured_enabled=structured_enabled,
+    )
+    cands_by_unit: dict[int, list[dict]] = {}
+    if scores is not None:
+        for c in cands:
+            sc = scores.get(c["idx"])
+            if sc is not None and float(sc) >= soft_threshold:
+                cands_by_unit.setdefault(c["unit_idx"], []).append((float(sc), c))
+
+    max_k = max(0, int(max_cuts_per_unit))
+    out: list[str] = []
+    for ui, u in enumerate(hunits):
+        utext = u["text"]
+        picked = cands_by_unit.get(ui, [])
+        if not picked or max_k <= 0 or u["group"] == "struct":
+            out.append(utext)
+            continue
+        # 按支持率从高到低选最多 max_k 刀（同分按从前到后顺序稳定）
+        picked.sort(key=lambda item: (-item[0], item[1]["clause_end"]))
+        chosen_ends = sorted({c["clause_end"] for _sc, c in picked[:max_k]})
+        bubbles = _cut_unit_at_clauses(utext, chosen_ends)
+        out.extend(bubbles if bubbles else [utext])
     return out
 
 
 __all__ = [
+    "CLAUSE_STARTERS",
     "ENGINE_VERSION",
-    "INTERJECTION_RE",
     "PROTECT_PATTERNS",
-    "SENT_END",
     "SOFT_END",
+    "SOFT_PUNCT_RE",
+    "SOFT_STRIP",
     "SENT_TAIL",
-    "find_cuts",
+    "extract_soft_candidates",
     "is_structured",
     "is_structured_text",
     "protect",
     "restore",
     "segment",
-    "target_for",
+    "split_hard_units",
 ]

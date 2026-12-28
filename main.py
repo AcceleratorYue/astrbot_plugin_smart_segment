@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""AstrBot 拟人分段插件（V6 自适应引擎）。
+"""AstrBot 拟人分段插件（V8 硬边界骨架 + 方案选择题贝叶斯边际软切）。
 
-用「结构感知 + 自适应段长 + 聊天软切」替代单条正则分段：
-- 目标段长随回复总长缩放（默认 0.40×总长，限 8~90 字）：短聊天切出短气泡，
-  长问答/阐述气泡自然变长（真人语料实测：总长 21–40 字时单条约 12–17 字，
-  151–220 字时约 63–85 字）；
-- 普通聊天允许在 `，；：` 处软切并省掉切点标点（真人气泡 84% 不以标点结尾，
-  以「，；：」结尾仅 0.1%）；
-- 语义边界分级：`。！？` 硬句末直接成条；`；：` 强语义点累计够长成条；`~ … —` 软收尾；
-  逗号只用于凑段长（不会在并列语义的逗号处提前切，也不会切开时间/比例里的冒号）；
-- 列表/标题/表格/代码块按结构切成语义单元（列表项的标题+链接+正文保留在一起），
-  结构边界不跨单元合并；长句优先在句末断开。
+- 硬边界决定骨架，永不合并：换行、结构化单元（列表/标题/表格/代码块）、句末 `。！？!?`、
+  英文句点、省略号（`…`/`……` 整体匹配防劈断，且停顿含义不合并）以及波浪号 `~`（支持 `~` 前极短语气词宽容合并）。
+- 取消一切配额制与字数凑段：废除 V6 `0.40×总长` 目标段长与 `_cap_merge` 段数上限合并，
+  绝不把完整句号句或换行缝合进同一个气泡。
+- 软切只在普通聊天的硬单元内部发生：软候选仅限 `，` 和 `；`（顿号/冒号不切），
+  由 Jev 方案选择题（choice）返回各切法概率并汇总贝叶斯边际支持率，过半支持（默认 0.50）才切；
+  每个硬单元最多软切 `max_cuts_per_unit` 刀（默认 2）。
+- 降级铁律：Jev 关闭/超时/异常时一律只走纯硬边界，绝不退回本地字数软切。
 
 接入方式：本插件在 on_decorating_result 钩子里把 Plain 拆成多个 Plain 组件，
-内置分段仍需保留（它负责逐段发送），但必须把它的正则改成直通式，
+内置分段仍需保留（负责逐段发送与间隔），但正则必须改成直通式 `(?s).+`，
 否则会对本插件已经切好的段再切一遍。插件启动时会检查并告警。
 
 发送间隔（0.3.0 起）：默认由本插件 TypingPacer 接管「拟人打字间隔」——
@@ -64,7 +62,7 @@ try:
 except ImportError:  # pragma: no cover - 极简测试桩环境
     TextPart = None  # type: ignore[assignment]
 
-VERSION = "0.4.5"
+VERSION = "0.5.0"
 LOG = "[SmartSegment]"
 
 # 高优先级的插件先跑。本插件要处理"最终真的会被发出去"的文本，所以排在
@@ -145,19 +143,9 @@ class SmartSegmentPlugin(Star):
         return max(low, min(high, value))
 
     def _segment_kwargs(self) -> dict[str, Any]:
-        """从配置取分段引擎参数（V6 自适应参数）。"""
-        cap_min = self._int("max_segments", 3, 1, 10)
-        cap_max = self._int("max_segments_structured", 16, 1, 40)
-        if cap_max < cap_min:
-            cap_max = cap_min
+        """从配置取 V8 分段引擎参数（仅硬边界与结构参数，无配额/凑段长参数）。"""
         return {
-            "ratio": self._float("adaptive_target_ratio", 0.40, 0.10, 1.00),
-            "target_min": self._int("target_min_len", 8, 4, 80),
-            "target_max": self._int("target_max_len", 90, 16, 200),
-            "max_ratio": self._float("max_len_ratio", 1.3, 1.0, 3.0),
-            "sentence_ratio": self._float("sentence_flush_ratio", 0.5, 0.1, 1.0),
-            "cap_min": cap_min,
-            "cap_max": cap_max,
+            "tilde_merge_min_chars": self._int("tilde_merge_min_chars", 5, 0, 12),
             "structured_enabled": self._bool("structured_enabled", True),
         }
 
@@ -259,6 +247,14 @@ class SmartSegmentPlugin(Star):
             changed = True
             new_chain.extend(Plain(piece) for piece in pieces)
 
+        # 记录本 event 已经过分段处理的最终文本，防止后续 Context.send_message 包装层
+        # 把同一批 Plain 拼回全文二次切分或重复调用判断模型。
+        try:
+            out_texts = [(c.text or "").strip() for c in new_chain if isinstance(c, Plain) and (c.text or "").strip()]
+            event.set_extra("_smart_segment_done_texts", out_texts)
+        except Exception:
+            pass
+
         if not changed:
             return
 
@@ -271,77 +267,35 @@ class SmartSegmentPlugin(Star):
                 pass
 
     async def _segment_with_jev(self, text: str) -> tuple[list[str], bool]:
-        """规则分段 + 可选的 AstrBot DecisionService（Jev）语义辅助。"""
+        """V8 主分段：纯硬边界骨架 + 可选 Jev 方案选择题贝叶斯边际软切。
+
+        - Jev 关闭、超时或异常时，``soft_scores`` 为 None，引擎只做硬边界切分，绝不本地软切；
+        - 绝不跨硬句末或换行合并，因此长汇报里的完整句子永远不会缝成一团；
+        - 不再单独运行旧「无标点过长补刀」层（避免与主分段边界归属冲突、二次切碎完整句）。
+        """
         seg_kwargs = self._segment_kwargs()
         jev_on = self._bool("jev_break_enabled", False)
         jev_used = False
-        soft_scores = None
+        soft_scores: dict[int, float] | None = None
+
         if jev_on:
             try:
                 soft_scores = await jev_break.score_soft_cuts_async(
                     text, self._config, context=self.context
                 )
-                if soft_scores:
+                if soft_scores is not None:
                     jev_used = True
             except Exception:
-                logger.debug(f"{LOG} Jev 软边界打分异常，回退规则", exc_info=True)
+                logger.debug(f"{LOG} Jev 方案题打分异常，回退纯硬边界", exc_info=True)
                 soft_scores = None
 
-        soft_scores_by_line = None
-        if jev_on and "\n" in text and not is_structured_text(text):
-            try:
-                soft_scores_by_line = await jev_break.score_lines_soft_cuts_async(
-                    text, self._config, context=self.context
-                )
-                if soft_scores_by_line is not None:
-                    jev_used = True
-            except Exception:
-                logger.debug(f"{LOG} 多行 Jev 软边界打分异常，回退保守本地准入", exc_info=True)
-                soft_scores_by_line = None
-
-        jev_thr = self._int("jev_break_threshold", 82, 50, 99) / 100.0
         pieces = segment(
             text,
             **seg_kwargs,
             soft_scores=soft_scores,
-            soft_scores_by_line=soft_scores_by_line,
-            jev_threshold=jev_thr,
-            jev_veto=self._int("jev_veto_threshold", 35, 0, 70) / 100.0,
+            soft_threshold=self._float("soft_cut_marginal_threshold", 0.50, 0.05, 0.95),
+            max_cuts_per_unit=self._int("max_cuts_per_unit", 2, 0, 6),
         )
-
-        # 边界归属分工：主分段已处理的标点软边界（无论过关已切还是未过关保留）一律不交给补刀重切；
-        # 补刀只评估主分段未覆盖的无标点气口（语气助词/连词处），既不推翻主分段判断也不误杀短原子句。
-        blocked_prefixes: list[str] = []
-        try:
-            from . import segmenter as _seg_mod  # type: ignore
-        except Exception:
-            import segmenter as _seg_mod  # type: ignore
-        lines_for_block = [ln for ln in str(text or "").replace("\r\n", "\n").split("\n") if ln.strip()]
-        for ln in lines_for_block:
-            _m, _sp = _seg_mod.protect(ln)
-            cls = _seg_mod._line_clauses(_m, _sp)
-            for c_idx in range(len(cls) - 1):
-                if cls[c_idx][1] in ("weak", "strong", "soft"):
-                    right_clause = str(cls[int(c_idx) + 1][0] or "").strip()
-                    if len(right_clause) >= 3:
-                        blocked_prefixes.append(right_clause)
-
-        # 结构化回复按分点/语义单元分段，不再交给 Jev 按语气词拆散
-        if jev_on and pieces and not (seg_kwargs.get("structured_enabled", True) and is_structured_text(text)):
-            try:
-                refined = await jev_break.split_overlong_pieces_async(
-                    pieces,
-                    self._config,
-                    context=self.context,
-                    cap_max=seg_kwargs["cap_max"],
-                    blocked_prefixes=blocked_prefixes or None,
-                )
-                if refined != pieces:
-                    pieces = refined
-                    jev_used = True
-            except Exception:
-                logger.debug(f"{LOG} Jev 过长段切分异常，沿用规则结果", exc_info=True)
-
         return pieces, jev_used
 
     # ------------------------------------------------------------ 主动消息分段钩子
@@ -396,7 +350,7 @@ class SmartSegmentPlugin(Star):
             yield event.plain_result("用法：/分段测试 <要测试的文本>")
             return
         pieces, jev_used = await self._segment_with_jev(raw)
-        tag = "（规则+Jev）" if jev_used else "（纯规则）"
+        tag = "（硬边界+Jev方案题）" if jev_used else "（纯硬边界）"
         lines = [f"原文 {len(raw)} 字 → {len(pieces)} 段{tag}"]
         pacing_on = self._bool("typing_interval_enabled", True) and len(pieces) > 1
         scale = habitat_speed_scale(event, self._bool("typing_habitat_sync", True))

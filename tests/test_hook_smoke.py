@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
-"""钩子冒烟测试：用桩模块加载真实 main.py，走一遍 on_decorating_result 全链路。
+"""钩子冒烟测试（V8）：用桩模块加载真实 main.py，走 on_decorating_result → _split_reply 全链路。
 
-不需要安装 AstrBot：在 sys.modules 中注入最小 astrbot 桩模块，再按包形式导入
-插件 main.py；配置使用与 _conf_schema.json 默认值一致的字典（不依赖运行目录）。
+验证：
+1. 普通回复经 _split_reply 后写入 _smart_segment_done_texts 标记；
+2. 若同一批 Plain 后续进入 proactive_delivery.handle_send，守卫命中 → 原样放行、绝不二次分段/重调 Jev；
+3. Jev 返回 None / 异常 / 关闭 时只输出硬边界；
+4. 外网连接全禁（即使插件误开真实 HTTP 客户端也不会发出网络包）。
 
 用法：python tests/test_hook_smoke.py
 """
@@ -10,9 +13,22 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import socket
 import sys
 import types
 from pathlib import Path
+
+_ORIG_CONNECT = socket.socket.connect
+
+
+def _loopback_only(self, address):
+    host = address[0] if isinstance(address, tuple) else address
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise RuntimeError(f"Network access forbidden in hook smoke test: {address!r}")
+    return _ORIG_CONNECT(self, address)
+
+
+socket.socket.connect = _loopback_only
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN))
@@ -37,252 +53,263 @@ class _Logger:
         pass
 
 
-# ---- 桩 astrbot 模块 ----
-astrbot = types.ModuleType("astrbot")
-api = types.ModuleType("astrbot.api")
-api.logger = _Logger()
-event_mod = types.ModuleType("astrbot.api.event")
+# ---- 桩 astrbot 模块（只在未安装真实 astrbot 时注入）----
+try:
+    import astrbot.api  # noqa: F401
+except Exception:
+    astrbot = types.ModuleType("astrbot")
+    api = types.ModuleType("astrbot.api")
+    api.logger = _Logger()
+    event_mod = types.ModuleType("astrbot.api.event")
 
+    class _AstrMessageEvent:
+        pass
 
-class _AstrMessageEvent:
-    pass
+    event_mod.AstrMessageEvent = _AstrMessageEvent
 
+    class _Filter:
+        @staticmethod
+        def on_decorating_result(priority=0):
+            return lambda fn: fn
 
-event_mod.AstrMessageEvent = _AstrMessageEvent
+        @staticmethod
+        def command(*a, **k):
+            return lambda fn: fn
 
+        @staticmethod
+        def custom_filter(*a, **k):
+            return lambda fn: fn
 
-class _Filter:
-    @staticmethod
-    def on_decorating_result(priority=0):
-        def deco(fn):
-            return fn
+        @staticmethod
+        def on_llm_request(priority=0):
+            return lambda fn: fn
 
-        return deco
+        @staticmethod
+        def on_llm_response(priority=0):
+            return lambda fn: fn
 
-    @staticmethod
-    def command(*a, **k):
-        def deco(fn):
-            return fn
+    event_mod.filter = _Filter()
+    mc = types.ModuleType("astrbot.api.message_components")
 
-        return deco
+    class Plain:
+        type = "plain"
 
-    @staticmethod
-    def custom_filter(*a, **k):
-        def deco(fn):
-            return fn
+        def __init__(self, text="", **_):
+            self.text = text
 
-        return deco
+    mc.Plain = Plain
+    star = types.ModuleType("astrbot.api.star")
 
-    @staticmethod
-    def on_llm_request(priority=0):
-        def deco(fn):
-            return fn
+    class Context:
+        pass
 
-        return deco
+    class Star:
+        def __init__(self, context=None, config=None):
+            self.context = context
+            self.config = config
 
-    @staticmethod
-    def on_llm_response(priority=0):
-        def deco(fn):
-            return fn
+    star.Context = Context
+    star.Star = Star
+    core = types.ModuleType("astrbot.core")
+    core_star = types.ModuleType("astrbot.core.star")
+    filter_pkg = types.ModuleType("astrbot.core.star.filter")
+    cmd_mod = types.ModuleType("astrbot.core.star.filter.command")
 
-        return deco
+    class GreedyStr:
+        pass
 
+    cmd_mod.GreedyStr = GreedyStr
+    for name, mod in [
+        ("astrbot", astrbot),
+        ("astrbot.api", api),
+        ("astrbot.api.event", event_mod),
+        ("astrbot.api.message_components", mc),
+        ("astrbot.api.star", star),
+        ("astrbot.core", core),
+        ("astrbot.core.star", core_star),
+        ("astrbot.core.star.filter", filter_pkg),
+        ("astrbot.core.star.filter.command", cmd_mod),
+    ]:
+        sys.modules[name] = mod
 
-event_mod.filter = _Filter()
-mc = types.ModuleType("astrbot.api.message_components")
-
-
-class Plain:
-    def __init__(self, text=""):
-        self.text = text
-
-
-mc.Plain = Plain
-star = types.ModuleType("astrbot.api.star")
-
-
-class Context:
-    pass
-
-
-class Star:
-    def __init__(self, context=None):
-        self.context = context
-
-
-star.Context = Context
-star.Star = Star
-core = types.ModuleType("astrbot.core")
-core_star = types.ModuleType("astrbot.core.star")
-filter_pkg = types.ModuleType("astrbot.core.star.filter")
-cmd_mod = types.ModuleType("astrbot.core.star.filter.command")
-
-
-class GreedyStr:
-    pass
-
-
-cmd_mod.GreedyStr = GreedyStr
-for name, mod in [
-    ("astrbot", astrbot),
-    ("astrbot.api", api),
-    ("astrbot.api.event", event_mod),
-    ("astrbot.api.message_components", mc),
-    ("astrbot.api.star", star),
-    ("astrbot.core", core),
-    ("astrbot.core.star", core_star),
-    ("astrbot.core.star.filter", filter_pkg),
-    ("astrbot.core.star.filter.command", cmd_mod),
-]:
-    sys.modules[name] = mod
-
-# ---- 以包形式加载插件 ----
-pkg = types.ModuleType("astrbot_plugin_smart_segment")
+# 以独立包名加载，避免污染真实 AstrBot 已加载的插件包名
+pkg_name = "smart_segment_smoke_pkg"
+pkg = types.ModuleType(pkg_name)
 pkg.__path__ = [str(PLUGIN)]
-sys.modules["astrbot_plugin_smart_segment"] = pkg
-spec = importlib.util.spec_from_file_location("astrbot_plugin_smart_segment.main", PLUGIN / "main.py")
+sys.modules[pkg_name] = pkg
+
+spec = importlib.util.spec_from_file_location(f"{pkg_name}.main", PLUGIN / "main.py")
 main = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = main
 spec.loader.exec_module(main)
 
-
-JEV_SCRIPT: list[dict[str, float]] = []
-
-
-class _FakeDecision:
-    async def ask(self, questions, state, *, provider_id=None):
-        import types
-        # V7：由每个用例显式声明 Jev 本次打分结果（JEV_SCRIPT 队列逐次弹出），
-        # 不再用写死 s0=0.15 / s1=0.90 的位置桩（那种桩不看标号指向哪句话，换题号映射就会把切点带歪）。
-        spec_map = JEV_SCRIPT.pop(0) if JEV_SCRIPT else {}
-        out = {}
-        for k in questions:
-            out[k] = types.SimpleNamespace(probability=float(spec_map.get(k, 0.5)))
-        return out
-
-
-class _FakeMgr:
-    curr_decision_provider_inst = object()
-    decision_provider_insts = [curr_decision_provider_inst]
-
-
-class _FakeCtx:
-    decision = _FakeDecision()
-    provider_manager = _FakeMgr()
-
-    def get_config(self, umo=None):
-        return {
-            "platform_settings": {
-                "segmented_reply": {
-                    "enable": True,
-                    "regex": "(?s).+",
-                    "content_cleanup_rule": "。\\s*$",
-                }
-            }
-        }
-
-
-class _FakeResult:
-    result_content_type = None
-
-    def __init__(self, texts):
-        self.chain = [Plain(t) for t in texts]
-
-    def is_llm_result(self):
-        return True
+Plain = main.Plain
 
 
 class _FakeEvent:
-    unified_msg_origin = "group:0"
-
-    def __init__(self, texts):
-        self._r = _FakeResult(texts)
+    def __init__(self, text: str, private: bool = False):
+        self.chain = [Plain(text)]
+        self._result = types.SimpleNamespace(
+            chain=self.chain,
+            result_content_type=None,
+            is_llm_result=lambda: True,
+        )
+        self.unified_msg_origin = "test:GroupMessage:123" if not private else "test:FriendMessage:123"
+        self.plugins_name = None
+        self._stopped = False
+        self._extras: dict = {}
 
     def get_result(self):
-        return self._r
+        return self._result
 
     def is_private_chat(self):
         return False
 
+    def is_stopped(self):
+        return False
 
-# 与 _conf_schema.json 默认值一致（debug_log 打开以便观察日志）
-CONFIG = {
+    def set_extra(self, k, v):
+        self._extras[k] = v
+
+    def get_extra(self, k, default=None):
+        return self._extras.get(k, default)
+
+
+BASE_CFG = {
     "enable": True,
-    "adaptive_target_ratio": 0.40,
-    "target_min_len": 8,
-    "target_max_len": 90,
-    "max_len_ratio": 1.3,
-    "sentence_flush_ratio": 0.5,
-    "max_segments": 3,
-    "max_segments_structured": 16,
-    "structured_enabled": True,
     "enable_in_groups": True,
     "enable_in_private": True,
-    "skip_if_over_chars": 0,
-    "warn_on_builtin_regex": True,
-    "debug_log": True,
-    "jev_break_enabled": True,
-    "decision_provider_id": "",
-    "jev_mode": "smart",
+    "typing_interval_enabled": False,
+    "proactive_segment_enabled": False,
+    "structured_enabled": True,
+    "tilde_merge_min_chars": 5,
+    "max_cuts_per_unit": 2,
+    "soft_cut_marginal_threshold": 0.50,
+    "max_plan_candidates_total": 48,
+    "jev_min_len": 6,
+    "jev_break_timeout_ms": 1000,
+    "debug_log": False,
 }
 
-plugin = main.SmartSegmentPlugin(_FakeCtx(), CONFIG)
+
+def _build_plugin(cfg_override: dict, jev_scores):
+    cfg = dict(BASE_CFG, **cfg_override)
+
+    async def fake_score(text, config, *, context=None):
+        if isinstance(jev_scores, Exception):
+            raise jev_scores
+        return jev_scores
+
+    orig_score = main.jev_break.score_soft_cuts_async
+    main.jev_break.score_soft_cuts_async = fake_score
+    ctx = types.SimpleNamespace(get_config=lambda umo=None: {"platform_settings": {"segmented_reply": {"enable": True, "regex": "(?s).+"}}})
+    plugin = main.SmartSegmentPlugin(ctx, cfg)
+    plugin._orig_score = orig_score  # type: ignore[attr-defined]
+    return plugin
 
 
-async def _run(texts: list[str]) -> list[str]:
-    main.jev_break.clear_cache()
-    ev = _FakeEvent(texts)
-    await plugin._split_reply(ev)
-    return [c.text for c in ev.get_result().chain if isinstance(c, Plain)]
+def _restore(plugin):
+    main.jev_break.score_soft_cuts_async = plugin._orig_score  # type: ignore[attr-defined]
 
 
-VRC_LIST = (
-    "刚在 GitHub 上替你捞了一圈，完全靠纯 AI 一键从零直出 VRChat 成品的仓库其实还没成型，目前比较好用的基本分两头拼起来：\n\n"
-    "1. 前半段做模型加绑骨\nhttps://github.com/PozzettiAndrea/ComfyUI-UniRig\n"
-    "如果你习惯用 ComfyUI，这个节点能把前面 Hunyuan3D 或 TRELLIS 出来的白模直接在本地自动绑好带蒙皮的骨骼（导出 Mixamo 格式 FBX），省掉手工刷权重的一大截功夫。\n\n"
-    "2. 后半段进 Unity 调模型和传 VRChat\nhttps://github.com/lighfu/Unity-Agent\n"
-    "这个专门对口 VRChat 的 Unity 插件，装好后可以直接靠对话让 AI 帮你配口型、PhysBone、表情菜单和 Modular Avatar 穿衣这些琐碎活。\n\n"
-    "3. 另外两个偏全流程自动化的思路\n如果想让 AI 代理同时连着 Blender 和 Unity 帮你改模修穿模，可以看看 https://github.com/Ryan6-VRC/atelier ；"
-    "要是偏向直接改二次元风且想少踩拓扑坑，还有个基于 VRoid 底模自动导出并检查 VRChat 面数合规的 https://github.com/hrabanazviking/Seidr-Smidja 。\n\n"
-    "你这次是打算从头捏个原创形象，还是先拿现成底模改着玩呀？"
-)
+def test_hook_01_hard_only_when_jev_none():
+    umber = (
+        "查到了，事有原型但被转发夸大串台了：加密模块 Umber Finch 在 Claude Desktop 桌面版里。"
+        "不在 Claude Code 命令行里。官方工程师 Addy Osmani 在 X 上承认是部分账号的反养号、反倒卖测试，已经关掉；"
+        "逆向和安装包核对也确认新版删掉了。键鼠只统计 5 秒动作次数，不记按了什么，也没查到读聊天证据。"
+        "网传的 153 次查询、136 字段是离线测试的能力上限，不是每次真传这么多，真实抓包只点名了 26 项；“申专利”那段是串了别的旧闻。"
+        "原始证据在 GitHub 的 LiteLoaderCC/claude-risk-control-report 仓库里。"
+    )
+    plugin = _build_plugin({"jev_break_enabled": True}, jev_scores=None)
+    try:
+        ev = _FakeEvent(umber)
+        asyncio.run(plugin.split_reply(ev))
+        texts = [c.text for c in ev.get_result().chain]
+        assert len(texts) == 6, texts
+        assert texts[1] == "不在 Claude Code 命令行里。", texts
+        assert ev.get_extra("_smart_segment_done_texts") == [t.strip() for t in texts]
+    finally:
+        _restore(plugin)
 
 
-def main_test() -> None:
-    repro_1247 = "第二张那脸一出来，仙气当场碎成渣了，这声“用户你有什么需求吗”听得我一哆嗦"
-    # (文本, 期望段数, 本轮 Jev ask 打分脚本队列)
-    cases = [
-        # 全长仅 18 字 < jev_min_len(20)，短句不送审也不拆碎 -> 1 条整句
-        ("今天去超市买了好多东西，累死了，你呢", 1, [{"s0": 0.90, "s1": 0.15}]),
-        ("樱花跟粉金色带铺得挺热闹，比赞那只手还挺有喜感的~", 2, [{"s0": 0.90}]),
-        ("被夹了吧\n我家那条也这德行", 2, [{}]),
-        ("如果明天不下雨，我们就去公园玩，顺便一起去吃顿好的呀", 2, [{"s0": 0.15, "s1": 0.90}]),
-        (
-            "这件事说起来确实挺让人意外的一开始大家都没把它当回事儿觉得不过是普通的小事直到后来越来越多的人发现不对劲才意识到问题原来一直都在那里藏着没人认真去看过",
-            2,
-            [{"c0": 0.90}],
-        ),
-        ("这题反差感很妙~帮你捋好了：\n\n1 立意：倍速能快进视频，快进不了成长。会开倍速是本事，会关倍速才是定力。\n2 析爆火：正因人人被催着跑，一句方言“慌啥子嘛”才成了千万人的减压阀——爆火本身，就是时代之“慌”的回声。\n3 好素材：AI翻唱出圈后，赵本山自己买下版权，录音棚里一句一句磨，说“孩子们爱听，那我就唱呗”——唱“别慌”的歌，恰恰是被慢慢磨出来的。\n4 辩证兜底：慢慢来不是躺平，是不被别人的时间表绑架；脚下可以加速，心里不能乱拍。\n\n标题备一个：《倍速时代，慌啥子嘛》", 6, [{}]),
-        # Jev 全给低分：句末硬标点成条，分号未过关不硬切 -> 2 条完整话
-        ("搭着用最顺手呀。grep 认死字面，查准符号和报错又快又稳，只是换个说法就瞎；向量能按意思先摸到大概位置，可代码一改索引容易旧，抠精确名字也不如它靠谱。", 2, [{"s0": 0.2, "s1": 0.2, "s2": 0.2}]),
-        (VRC_LIST, 8, [{}]),
-        # 12:47 真实回归：Jev 判 0.46/0.48 不过关 -> 只发 1 条完整话，不拆成对仗短评
-        (repro_1247, 1, [{"s0": 0.46, "s1": 0.48}]),
-        # 12:47 对照：Jev 判第一处过关 -> 软切正常工作 -> 2 条
-        (repro_1247, 2, [{"s0": 0.91, "s1": 0.20}]),
-    ]
-    for text, expected, jev_steps in cases:
-        JEV_SCRIPT.clear()
-        JEV_SCRIPT.extend(dict(d) for d in jev_steps)
-        out = asyncio.run(_run([text]))
-        assert len(out) == expected, (text[:30], len(out), out)
-        print(f"OK hooks: {len(out)} 条 <- {text[:36]!r}")
-    # debug_log 生效、链路日志可见
-    assert any("分段 2 条" in x for x in _logs) or any("分段" in x for x in _logs), _logs[-5:]
-    assert any("内置分段正则已是直通式" in x for x in _logs), _logs[-5:]
+def test_hook_02_soft_cut_with_marginal_scores_and_proactive_guard():
+    txt = "今天去超市买了好多东西，累死了，你呢。明天还要早起赶车，得早点睡"
+    plugin = _build_plugin({"jev_break_enabled": True}, jev_scores={0: 0.85})
+    try:
+        ev = _FakeEvent(txt)
+        asyncio.run(plugin.split_reply(ev))
+        texts = [c.text for c in ev.get_result().chain]
+        # 0 号软候选「今天去超市买了好多东西，」处切开；句号硬边界另起一泡
+        assert len(texts) == 3, texts
+        assert texts[0] == "今天去超市买了好多东西", texts
+        assert texts[1] == "累死了，你呢。", texts
+        assert texts[2].startswith("明天还要早起赶车"), texts
 
+        # 验证 proactive_delivery.handle_send 守卫：把切好的 3 个 Plain 重新装进一个 MessageChain 调 handle_send，
+        # 检查它直接 _pass_through、不调用 _segment_with_jev！
+        from smart_segment_smoke_pkg import proactive_delivery as pd
+
+        ctrl = pd.ProactiveDeliveryController(plugin)
+        ctrl._installed = True
+        pass_calls = []
+
+        async def fake_pass_through(orig_send, core_context, session, message_chain):
+            pass_calls.append("pass")
+            return True
+
+        called_seg = []
+
+        async def spy_segment(text):
+            called_seg.append(text)
+            return [text], False
+
+        orig_handle = ctrl._pass_through
+        ctrl._pass_through = fake_pass_through  # type: ignore[method-assign]
+        orig_seg_method = plugin._segment_with_jev
+        plugin._segment_with_jev = spy_segment  # type: ignore[method-assign]
+        try:
+            # 注入当前事件上下文
+            import contextvars
+            from astrbot.core.platform.astr_message_event import current_message_event  # type: ignore
+
+            token = current_message_event.set(ev)
+            try:
+                chain_obj = types.SimpleNamespace(chain=[Plain(t) for t in texts])
+                ok = asyncio.run(ctrl.handle_send(None, None, ev.unified_msg_origin, chain_obj))
+                assert ok is True and pass_calls == ["pass"] and called_seg == [], (
+                    f"防二次分段守卫未生效: pass={pass_calls}, seg_called={called_seg}"
+                )
+            finally:
+                current_message_event.reset(token)
+        finally:
+            ctrl._pass_through = orig_handle  # type: ignore[method-assign]
+            plugin._segment_with_jev = orig_seg_method  # type: ignore[method-assign]
+    finally:
+        _restore(plugin)
+
+
+def test_hook_03_jev_exception_never_breaks_and_only_hard_cuts():
+    plugin = _build_plugin({"jev_break_enabled": True}, jev_scores=RuntimeError("boom"))
+    try:
+        t = "今天去超市买了好多东西，累死了，你呢。明天再聊。"
+        ev = _FakeEvent(t)
+        asyncio.run(plugin.split_reply(ev))
+        texts = [c.text for c in ev.get_result().chain]
+        # 异常回退纯硬边界 → 2 条（句号处切）
+        assert texts == ["今天去超市买了好多东西，累死了，你呢。", "明天再聊。"], texts
+    finally:
+        _restore(plugin)
+
+
+def _run_tests():
+    test_hook_01_hard_only_when_jev_none()
+    print("OK hooks: hard_only_when_jev_none")
+    test_hook_02_soft_cut_with_marginal_scores_and_proactive_guard()
+    print("OK hooks: soft_cut_and_proactive_anti_double_guard")
+    test_hook_03_jev_exception_never_breaks_and_only_hard_cuts()
+    print("OK hooks: jev_exception_fallback_hard_only")
     print("ALL_OK (hook smoke)")
 
 
 if __name__ == "__main__":
-    main_test()
+    _run_tests()

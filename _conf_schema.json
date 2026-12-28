@@ -2,7 +2,7 @@
   "enable": {
     "description": "启用拟人分段",
     "type": "bool",
-    "hint": "开启后本插件接管分段：保护代码/链接/引号/编号 → 按结构/句末/软标点切分 → 按自适应段长打包。需要同时把 AstrBot 内置分段正则改为直通（见 README）。",
+    "hint": "开启后本插件接管分段：保护代码/链接/引号/编号 → 按硬边界切出完整骨架 → 可选由判断模型在句内逗号分号处软切。硬句末与换行永不合并。需保持 AstrBot 内置分段正则 (?s).+ 直通（见 README）。",
     "default": true
   },
   "typing_interval_enabled": {
@@ -82,6 +82,11 @@
     "default": false,
     "hint": "开启后在日志中打印每条气泡的实际间隔秒数、触发模型、作息倍率与节律阶段。"
   },
+  "typing_input_status_link_enabled": {
+    "type": "bool",
+    "description": "私聊打字间隔期间发送「对方正在输入…」状态（联动 better_qq_chat 官方服务）",
+    "default": true
+  },
   "proactive_segment_enabled": {
     "description": "启用主动消息分段（定时任务 / 工具发送）",
     "type": "bool",
@@ -126,68 +131,17 @@
     "default": true,
     "hint": "开启后，20 秒内针对同一会话的第 2 次及后续纯文本主动发送会先补一个打字衔接间隔再发出，避免模型连调几次 send_message_to_user 工具时零间隔连发。"
   },
-  "adaptive_target_ratio": {
-    "description": "自适应段长系数",
-    "type": "float",
-    "slider": {
-      "min": 0.15,
-      "max": 0.8,
-      "step": 0.01
-    },
-    "hint": "目标段长 ≈ 回复总长 × 该系数（限制在「目标段长下限~上限」之间）。真人语料：总长 21–40 字时单条约 12–17 字，111–150 字时约 46–58 字，151–220 字时约 63–85 字，对应系数约 0.38–0.42。默认 0.40。",
-    "default": 0.4
-  },
-  "target_min_len": {
-    "description": "目标段长下限（字）",
-    "type": "int",
-    "hint": "短消息的目标段长不低于这个值，避免切成 2–3 字碎片。默认 8。",
-    "default": 8
-  },
-  "target_max_len": {
-    "description": "目标段长上限（字）",
-    "type": "int",
-    "hint": "长消息的目标段长不超过这个值；结构化消息的语义单元（如列表项 标题+链接+正文）也按它聚合。默认 90。",
-    "default": 90
-  },
-  "max_len_ratio": {
-    "description": "单段硬上限系数",
-    "type": "float",
-    "slider": {
-      "min": 1.0,
-      "max": 2.5,
-      "step": 0.05
-    },
-    "hint": "单段上限 = max(32, 目标段长 × 该系数)。只有再加一个子句会超过上限时才提前封口。默认 1.3。",
-    "default": 1.3
-  },
-  "sentence_flush_ratio": {
-    "description": "强语义点/软收尾独立成条的阈值系数",
-    "type": "float",
-    "slider": {
-      "min": 0.2,
-      "max": 1.0,
-      "step": 0.05
-    },
-    "hint": "`；：`（并列/总分语义点）与 `~ ～ … —`（软收尾）累计长度达到「目标段长 × 该系数」（限 5~24 字）就独立成条，否则并入后文凑段长；硬句末 `。！？!?` 与英文句点总是直接成条。默认 0.5。",
-    "default": 0.5
-  },
-  "max_segments": {
-    "description": "短回复最多分几段（下限）",
-    "type": "int",
-    "hint": "段数上限随总长自适应放大时，最少保留这么多；真人 98.8% 的发言不超过 3 条，默认 3。",
-    "default": 3
-  },
-  "max_segments_structured": {
-    "description": "长回复/结构化回复最多分几段（上限）",
-    "type": "int",
-    "hint": "长消息与结构化消息（列表/标题/表格）段数上限；结构化消息只在同一语义单元内合并，不跨列表项/表格行合并。默认 16。",
-    "default": 16
-  },
   "structured_enabled": {
     "description": "启用结构感知（列表/标题/表格/代码块）",
     "type": "bool",
-    "hint": "开启后：列表项、标题、表格行、代码块是硬语义边界，列表项的「标题+链接+正文」作为一个语义单元保留；关闭后按普通聊天处理（换行仍为边界）。",
+    "hint": "开启后：列表项、标题、表格行、代码块各自为完整硬边界单元（单元内标题+链接+正文保留为一个气泡，内部不软切）；普通聊天按换行与硬句末切分。",
     "default": true
+  },
+  "tilde_merge_min_chars": {
+    "description": "波浪号 ~ 短前缀宽容字数",
+    "type": "int",
+    "default": 5,
+    "hint": "~ / ～ 属于硬句末；但若 ~ 前面的正文不足该字数（如「好耶~我们出发吧」），允许不切开、与同行下文连在同一气泡。设为 0 表示 ~ 一律硬断。省略号（……）不受此项影响，永远带停顿独立成泡。默认 5。"
   },
   "enable_in_groups": {
     "description": "在群聊中启用",
@@ -217,79 +171,51 @@
     "default": false
   },
   "jev_break_enabled": {
-    "description": "启用 Jev 语义辅助分段",
+    "description": "启用 Jev 方案题软切（积极软切）",
     "type": "bool",
-    "hint": "直接调用 AstrBot「提供商 → 判断模型」（context.decision），不再依赖 attention_gate 配置。开启后可在聊天软边界（，；：）打分避开强关联断点，并对过长无标点段补刀；不可用或超时自动回退纯规则。",
-    "default": false
+    "default": true,
+    "hint": "开启后在普通句子的逗号、分号（不含顿号、冒号）处用方案选择题（choice）判断怎么拆最自然：超过半数方案赞成在此下刀才切。Jev 关闭/超时/异常时一律只按硬句末、省略号、波浪号与换行切，绝不按字数硬切软标点。需使用兼容 systemone 协议的判断模型。"
   },
   "decision_provider_id": {
     "description": "AstrBot 判断模型 Provider ID",
     "type": "string",
-    "hint": "填写 AstrBot「提供商 → 判断模型」中已启用 Provider 的 ID（例如 attention_gate_decision）；留空自动使用 AstrBot 当前默认判断模型。",
+    "hint": "填写 AstrBot「提供商 → 判断模型」中已启用的 systemone Provider ID（如 moark_decision）；留空自动使用当前默认判断模型。",
     "default": "",
     "_special": "select_provider_decision"
   },
-  "jev_mode": {
-    "description": "Jev 辅助模式",
-    "type": "string",
-    "options": [
-      "smart",
-      "overlong_only"
-    ],
-    "hint": "smart：聊天软边界（，；：）语义打分 + 过长无标点段切分；overlong_only：仅切分规则切不动的过长无标点段。",
-    "default": "smart"
+  "soft_cut_marginal_threshold": {
+    "description": "软切边际支持率阈值",
+    "type": "float",
+    "default": 0.5,
+    "slider": {
+      "min": 0.2,
+      "max": 0.8,
+      "step": 0.05
+    },
+    "hint": "贝叶斯边际支持率 mA = 所有赞成在此下刀的切法方案概率之和。默认 0.50（过半方案赞成才切，实测强关联误切极低）；调低到 0.40 会让日常闲聊切出更多短气泡（长句也会拆得更碎）；调高到 0.55~0.60 更保守。"
   },
-  "jev_break_threshold": {
-    "description": "Jev 断句置信阈值（%）",
+  "max_cuts_per_unit": {
+    "description": "单句内部最多软切刀数",
     "type": "int",
-    "hint": "概率不低于该值的候选断点会被直接采用（高分提前断、过长段补刀）。默认 82。",
-    "default": 82
+    "default": 2,
+    "hint": "每个硬句末/换行切出的完整句子内部，最多采纳得分最高的这几刀软切（默认 2 刀，防止长句被剁碎成十几个短泡）。设为 0 等价于关闭一切软切。此上限只限制软切刀数，绝不合并硬句末或换行。"
   },
-  "jev_veto_threshold": {
-    "description": "Jev 强关联否决阈值（%）",
+  "max_plan_candidates_total": {
+    "description": "单次请求最大软候选数",
     "type": "int",
-    "hint": "smart 模式下，概率不高于该值的逗号/分号（如「虽然…但是」「如果…就」）视为强关联，规则不主动切断（除非单段超上限）。默认 35。",
-    "default": 35
+    "default": 48,
+    "hint": "一次判断请求最多评估的逗号/分号候选总数（默认 48）。超出时按硬句轮询均摊名额，保证后面的句子也有机会被评分。一般聊天与汇报均远低于此值，全部合并进一次请求完成。"
   },
   "jev_min_len": {
-    "description": "Jev 聊天软边界触发最小字数",
+    "description": "Jev 打分触发最小字数",
     "type": "int",
-    "hint": "单行普通聊天达到该字数且含 >=1 个软停顿（，；：或 ~…—）时才调用 Jev 软边界打分，过短消息直接零延迟走规则。默认 20。",
-    "default": 20
-  },
-  "jev_piece_len": {
-    "description": "Jev 过长无标点段触发字数",
-    "type": "int",
-    "hint": "只针对主分段后仍 >= 该字数（去 URL 纯文本）的真正超长块做 Jev 无标点气口补刀（默认 72；真人语料 P95≈36、P99≈76，三四十字的完整句不补刀）。补刀只评估主分段未覆盖的无标点气口、不碰标点边界；不设短句最小字数禁令，4~13 字自然短原子句可正常切出，仅防 <3 字孤字残渣。",
-    "default": 72
+    "default": 6,
+    "hint": "文本小于该字数时直接只按硬边界切（默认 6）。不设上限，长回复一样完整送评。"
   },
   "jev_break_timeout_ms": {
     "description": "Jev 请求超时（毫秒）",
     "type": "int",
-    "hint": "超过就放弃等待并按纯规则发送，避免拖慢回复。默认 1200。",
-    "default": 1200
-  },
-  "jev_break_url": {
-    "description": "外部 Jev 服务地址（可选兜底）",
-    "type": "string",
-    "hint": "仅当 AstrBot 未配置判断模型 Provider 时才使用此自定义地址；一般留空。",
-    "default": ""
-  },
-  "jev_break_model": {
-    "description": "外部 Jev 模型名（可选兜底）",
-    "type": "string",
-    "hint": "仅外部兜底地址使用；一般留空。",
-    "default": ""
-  },
-  "jev_break_api_key": {
-    "description": "外部 Jev API Key（可选兜底）",
-    "type": "string",
-    "hint": "仅外部兜底地址使用；一般留空。",
-    "default": ""
-  },
-  "typing_input_status_link_enabled": {
-    "type": "bool",
-    "description": "私聊打字间隔期间发送「对方正在输入…」状态（联动 better_qq_chat 官方服务）",
-    "default": true
+    "default": 2500,
+    "hint": "超过该时间未返回就放弃软切、直接按纯硬边界发送（默认 2500 毫秒，实测单次往返约 250~500 毫秒）。超时只会少切、绝不会多切乱切。"
   }
 }

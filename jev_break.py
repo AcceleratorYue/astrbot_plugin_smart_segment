@@ -1,364 +1,516 @@
 # -*- coding: utf-8 -*-
-"""Jev 语义辅助分段（V2，走 AstrBot DecisionService）。
+"""V8 语义辅助分段：基于方案选择题（Choice）的贝叶斯边际软切判定。
 
-在纯规则分段之外，通过 AstrBot 的判断模型接口（``context.decision``，支持
-``system_one_decision`` / ``openai_decision``，不再读取其它插件配置）提供两项增强：
-
-1. **聊天软边界语义打分**（``score_soft_cuts_async``）：
-   对含多个 `，；：` 的普通聊天回复，一次请求为各个软边界打分：
-   - 高置信语义切换（``>= jev_break_threshold``）提前独立成条；
-   - 强关联搭配（``<= jev_veto_threshold``，如「虽然…但是」「如果…就」）不主动切断，
-     交给后续更自然的边界再断。
-2. **过长无标点段安全多刀切分**（``split_overlong_pieces_async``）：
-   对规则切完后仍然过长（``>= jev_piece_len``）的纯文本段，先用 ``protect()`` 遮蔽
-   URL/代码/引号/括号/时间/缩写，只在安全位置生成候选断点，一次请求选出自然停顿
-   并允许最多切多刀；失败/超时静默回退规则结果。
-
-约束：
-- 仅走 AstrBot ``context.decision``（或显式配置的 ``jev_break_url`` 兜底），绝不耦合
-  ``attention_gate`` 等其它插件的配置文件；
-- 任何异常/超时均静默回退，不拖慢也不阻断消息发送。
+设计要点（2026-12-28 校准实验标定）：
+1. **方案选择题（路线 1）**：为每个含软候选的硬单元列出代表性切法方案（含「不拆开」保底项），
+   让判断模型直接比较具体分段效果并给出各方案概率分布，而不是逐点问抽象的是非概率。
+2. **贝叶斯边际支持率（BMA marginal）**：某软切点 ``k`` 的支持率 ``mA[k]`` = 所有包含该切点的
+   候选方案概率之和；``mA[k] >= soft_threshold``（默认 0.50，即过半方案支持在此下刀）才准入。
+3. **一次请求问完全部硬单元**：把各硬单元的方案题放入同一个 ``questions`` 字典一次发完。
+   候选超预算（默认 48 个全局候选）时**按硬单元轮询均摊名额**，绝不只喂前两行饿死后面。
+4. **绕过 AstrBot 4.30.5 的 choice 解析缺陷（不改系统文件）**：
+   官方 ``SystemOneDecisionProvider.ask`` 对 ``choice`` 答案强制要求 ``confidence`` 字段，
+   而 Moark ``/systemone`` 的 ``choice`` 响应只返回 ``choice`` 与 ``probabilities``，导致全部报
+   ``Invalid choice answer``。本模块直接复用该 provider 实例自带的 ``httpx.AsyncClient``
+   （自带鉴权 header、连接池与并发信号量）发送完全一致的 ``systemone`` payload，本地直接解析
+   ``choice`` + ``probabilities``，不修改任何 site-packages 文件。
+   若 provider 非 systemone HTTP 形态（例如测试桩 ``context.decision``），自动回退 ``context.decision.ask``。
+5. **降级安全铁律**：任何超时、异常、缺失配置或返回不完整，统一返回 ``None``。
+   上层收到 ``None`` 只做硬边界切分，绝不退回任何按字数切逗号/分号的本地规则。
 """
+
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
+import math
 import re
 import threading
-import time
-import urllib.request
 from typing import Any
 
-try:
-    from astrbot.api import logger
-except Exception:  # pragma: no cover - 单测环境
-    import logging
-
-    logger = logging.getLogger(__name__)
+from astrbot.api import logger
 
 try:
-    from astrbot.core.provider.entities import DecisionBooleanQuestion, ProviderType
+    from astrbot.core.provider.entities import (
+        DecisionBooleanQuestion,
+        DecisionChoiceQuestion,
+    )
+except Exception:  # pragma: no cover - 极简测试桩环境
+    class DecisionChoiceQuestion:  # type: ignore[no-redef]
+        def __init__(self, instructions: str, criteria: dict[str, str]) -> None:
+            self.instructions = instructions
+            self.criteria = criteria
 
-    DECISION_ENTITIES_AVAILABLE = True
-except Exception:  # pragma: no cover - 单测或旧版本环境
-    DecisionBooleanQuestion = None  # type: ignore[assignment]
-    ProviderType = None  # type: ignore[assignment]
-    DECISION_ENTITIES_AVAILABLE = False
+    class DecisionBooleanQuestion:  # type: ignore[no-redef]
+        def __init__(self, instructions: str, criteria: dict[str, str] | None = None) -> None:
+            self.instructions = instructions
+            self.criteria = criteria
 
-try:
-    from . import segmenter
-except ImportError:  # pragma: no cover - 独立导入兜底
-    import segmenter
+from . import segmenter
 
-MARKERS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫"
-SOFT_CHARS = "，、；："
-# 无标点气口只看真正的句末语气助词；定语助词「的」去掉，避免在「…的标题/…的东西」偏正词组中间劈开
-PARTICLE_CHARS = "了啊吧呢嘛哦呀哈啦诶噢喔呗咯嘞"
-CONJ_WORDS = (
-    "然后", "所以", "但是", "而且", "不过", "可是", "因为", "其实", "反正", "只是",
-    "还有", "或者", "要是", "于是", "结果", "问题是", "重点是", "就是说", "所以说",
-)
-DEFAULT_MODEL = "NeoHorse-Jev-4B"
-MAX_OVERLONG_CANDIDATES = 4
-MAX_SOFT_CANDIDATES = 6
-MIN_LEFT = 6
-MIN_RIGHT = 5
-CACHE_LIMIT = 256
+LOG = "[SmartSegment]"
+MARKERS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
 
-_PH = "\u0000"
-_PH_RE = re.compile(r"\u0000(\d+)\u0000")
-
-_soft_cache: dict[str, dict[int, float] | None] = {}
-_overlong_cache: dict[str, list[str] | None] = {}
+_CACHE_LIMIT = 256
+# provider_id|model|body -> {global_cand_idx: marginal_prob} | None
+_plan_cache: dict[str, dict[int, float] | None] = {}
 _cache_lock = threading.Lock()
 
+# 单次请求最大软候选数上限（限制 payload 体量与题目数，按硬单元均匀分配名额）
+MAX_PLAN_CANDIDATES_TOTAL = 48
+# 单个硬单元方案题的最大选项数（含「不拆开」保底项）
+MAX_PLAN_OPTIONS_PER_UNIT = 8
 
-def _clean(text: str) -> str:
-    return (text or "").replace("\u200b", "").strip()
+
+def clear_cache() -> None:
+    with _cache_lock:
+        _plan_cache.clear()
 
 
 def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
     if cfg is None:
         return default
+    if isinstance(cfg, dict):
+        return cfg.get(key, default)
     try:
         return cfg.get(key, default)
     except Exception:
-        return default
+        return getattr(cfg, key, default)
 
 
 def _cfg_bool(cfg: Any, key: str, default: bool) -> bool:
-    v = _cfg_get(cfg, key, default)
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, str):
-        return v.strip().lower() in {"1", "true", "yes", "on"}
-    if isinstance(v, (int, float)):
-        return bool(v)
-    return default
+    val = _cfg_get(cfg, key, default)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val) if val is not None else default
 
 
 def _cfg_int(cfg: Any, key: str, default: int, low: int, high: int) -> int:
     try:
-        val = int(_cfg_get(cfg, key, default))
+        v = int(_cfg_get(cfg, key, default))
     except (TypeError, ValueError):
-        return default
-    return max(low, min(high, val))
+        v = default
+    return max(low, min(high, v))
 
 
-def _cfg_float(cfg: Any, key: str, default: float) -> float:
-    try:
-        return float(_cfg_get(cfg, key, default))
-    except (TypeError, ValueError):
-        return default
+def _clean(text: str) -> str:
+    return str(text or "").strip()
 
 
-def clear_cache() -> None:
-    """清空内存缓存（供测试或配置变更后使用）。"""
-    with _cache_lock:
-        _soft_cache.clear()
-        _overlong_cache.clear()
+def _soft_strip(s: str) -> str:
+    return str(s or "").strip().rstrip(segmenter.SOFT_STRIP).strip()
 
 
-# ---------------------------------------------------------------- 保护区间感知的候选点
+# ---------------------------------------------------------------- 方案选项构造（与校准实验严格一致）
 
-def _placeholder_ranges(masked: str) -> list[tuple[int, int]]:
-    return [(m.start(), m.end()) for m in _PH_RE.finditer(masked)]
-
-
-def _in_placeholder(pos: int, ph_ranges: list[tuple[int, int]]) -> bool:
-    for s, e in ph_ranges:
-        if s < pos < e:
-            return True
-    return False
-
-
-def _candidates_masked(text: str, limit: int = MAX_OVERLONG_CANDIDATES) -> tuple[str, list[str], list[int]]:
-    """在 ``protect(text)`` 后的文本上挑选安全的候选断点（避开 URL/代码/引号/括号/时间）。
-
-    Returns:
-        (masked, spans, masked_positions)
-    """
-    masked, spans = segmenter.protect(text)
-    ph_ranges = _placeholder_ranges(masked)
-    scored: list[tuple[float, int]] = []
-    n = len(masked)
-    for i in range(1, n):
-        if _in_placeholder(i, ph_ranges):
-            continue
-        # 跳过占位符本身的边界紧邻前一个字符的内部：i 必须在占位符外部或边界外
-        left_raw = masked[:i]
-        right_raw = masked[i:]
-        if not left_raw.strip() or not right_raw.strip():
-            continue
-        left = segmenter.restore(left_raw, spans)
-        right = segmenter.restore(right_raw, spans)
-        if len(left.strip()) < MIN_LEFT or len(right.strip()) < MIN_RIGHT:
-            continue
-        score = 0.0
-        if left[-1] in SOFT_CHARS:
-            score += 3.0
-        elif left[-1] in PARTICLE_CHARS:
-            score += 2.0
-        if any(right.lstrip().startswith(w) for w in CONJ_WORDS):
-            score += 2.5
-        if score <= 0:
-            continue
-        # 越靠近中段越优先（避免 6 字切尾巴）
-        mid_bonus = 1.0 - abs(len(left) / max(1, len(text)) - 0.5)
-        scored.append((score + mid_bonus * 0.5, i))
-
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    picked: list[int] = []
-    for _, pos in scored:
-        # 还原后相邻切点至少隔 5 个真实字符
-        ok = True
-        for other in picked:
-            lo, hi = min(pos, other), max(pos, other)
-            between = segmenter.restore(masked[lo:hi], spans).strip()
-            if segmenter._body_len(between) < 4:
-                ok = False
-                break
-        if ok:
-            picked.append(pos)
-        if len(picked) >= limit:
-            break
-    return masked, spans, sorted(picked)
-
-
-def candidates(text: str, limit: int = MAX_OVERLONG_CANDIDATES) -> list[int]:
-    """兼容旧接口：返回原文安全候选下标列表（避开受保护片段）。"""
-    body = _clean(text)
-    if len(body) < MIN_LEFT + MIN_RIGHT:
-        return []
-    masked, spans, mpos = _candidates_masked(body, limit=limit)
-    out: list[int] = []
-    for pos in mpos:
-        left = segmenter.restore(masked[:pos], spans)
-        out.append(len(left))
+def _unit_clause_map(unit_text: str) -> list[str]:
+    masked, spans = segmenter.protect(unit_text)
+    ph_spans = segmenter._placeholder_spans(masked)
+    ms = [m for m in segmenter.SOFT_PUNCT_RE.finditer(masked) if not segmenter._in_spans(m.start(), ph_spans)]
+    bounds = [0] + [m.end() for m in ms] + [len(masked)]
+    out = []
+    for i in range(len(bounds) - 1):
+        raw = segmenter.restore(masked[bounds[i]:bounds[i + 1]], spans).strip()
+        if raw:
+            out.append(raw)
     return out
 
 
-# ---------------------------------------------------------------- AstrBot Decision 调用层
+def _all_cut_combos(n: int, max_options: int = MAX_PLAN_OPTIONS_PER_UNIT) -> list[tuple[int, ...]]:
+    """为含 n 个可切软候选的硬单元挑选最多 max_options-1 个代表性切法组合（不含空集）。"""
+    if n <= 0:
+        return []
+    if n <= 3:
+        combos: list[tuple[int, ...]] = []
+        for r in range(1, n + 1):
+            for c in itertools.combinations(range(n), r):
+                combos.append(c)
+        return combos[: max(0, max_options - 1)]
 
-async def _decision_provider_ready(context: Any, provider_id: str) -> bool:
-    """确认 AstrBot 里是否有可用的判断模型 Provider。"""
-    if context is None or getattr(context, "decision", None) is None:
-        return False
-    manager = getattr(context, "provider_manager", None)
-    if manager is None:
-        # 若调用方注入了自定义/桩 context.decision 但未提供 provider_manager，仍放行
-        return True
+    ordered: list[tuple[int, ...]] = []
+    singles = sorted([(abs(i - (n - 1) / 2.0), i) for i in range(n)])
+    for _, i in singles:
+        ordered.append((i,))
+    for i in range(n - 1):
+        ordered.append((i, i + 1))
+    ordered.append(tuple(range(n)))
+    seen: set[tuple[int, ...]] = set()
+    out: list[tuple[int, ...]] = []
+    for c in ordered:
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+        if len(out) >= max_options - 1:
+            break
+    return out
+
+
+def _select_balanced_cands(cands: list[dict], limit: int) -> list[dict]:
+    """按硬单元轮询均摊名额，保证每个硬单元都有代表候选，而不是按全文顺序截断饿死后面的行。"""
+    if len(cands) <= limit:
+        return list(cands)
+    by_unit: dict[int, list[dict]] = {}
+    for c in cands:
+        by_unit.setdefault(c["unit_idx"], []).append(c)
+    selected: list[dict] = []
+    round_idx = 0
+    while len(selected) < limit:
+        added_this_round = False
+        for ui in sorted(by_unit.keys()):
+            bucket = by_unit[ui]
+            if round_idx < len(bucket):
+                selected.append(bucket[round_idx])
+                added_this_round = True
+                if len(selected) >= limit:
+                    break
+        if not added_this_round:
+            break
+        round_idx += 1
+    selected.sort(key=lambda c: c["idx"])
+    # 重新映射连续全局标号，保证标号连续可读
+    remap = {old["idx"]: new_i for new_i, old in enumerate(selected)}
+    for new_i, c in enumerate(selected):
+        c["plan_idx"] = new_i
+    for old_idx, new_i in remap.items():
+        pass
+    return selected
+
+
+def build_plan_questions(text: str, cfg: Any) -> tuple[dict[str, Any], dict[str, dict], str, list[dict]] | None:
+    """为整篇文本构造方案选择题集合。
+
+    Returns:
+        ``(questions, meta_by_head, state_text, ordered_selected_cands)``；无软候选时返回 ``None``。
+        ``meta_by_head[head]["opt_map"]`` 的值为选中的候选对象列表（每个含原 ``idx`` 与 ``plan_idx``）。
+    """
+    tilde_min = _cfg_int(cfg, "tilde_merge_min_chars", 5, 0, 12)
+    struct_enabled = _cfg_bool(cfg, "structured_enabled", True)
+    hunits, cands = segmenter.extract_soft_candidates(
+        text,
+        tilde_merge_min_chars=tilde_min,
+        structured_enabled=struct_enabled,
+    )
+    if not cands:
+        return None
+
+    budget = _cfg_int(cfg, "max_plan_candidates_total", MAX_PLAN_CANDIDATES_TOTAL, 6, 120)
+    selected = _select_balanced_cands(cands, budget)
+    for pi, c in enumerate(selected):
+        c["plan_idx"] = pi
+
+    by_unit: dict[int, list[dict]] = {}
+    for c in selected:
+        by_unit.setdefault(c["unit_idx"], []).append(c)
+
+    questions: dict[str, DecisionChoiceQuestion] = {}
+    meta_by_head: dict[str, dict] = {}
+    unit_order = sorted(by_unit.keys())
+
+    for order_i, ui in enumerate(unit_order, start=1):
+        u_cands = by_unit[ui]
+        unit_text = hunits[ui]["text"]
+        all_clauses = _unit_clause_map(unit_text)
+        if len(all_clauses) < 2:
+            continue
+
+        # 将每个候选映射到它在 all_clauses 中对应的切缝位置（第几个子句之后）
+        clause_end_map: dict[int, int] = {}  # plan_idx -> clause_end
+        used_ce: set[int] = set()
+        for c in u_cands:
+            found = None
+            for ai, ac in enumerate(all_clauses):
+                if ai in used_ce:
+                    continue
+                if ac == c["left_clause"]:
+                    found = ai
+                    break
+            if found is None:
+                # 按顺序找最近可用的切缝
+                for ai in range(len(all_clauses) - 1):
+                    if ai not in used_ce:
+                        found = ai
+                        break
+            if found is not None:
+                used_ce.add(found)
+                clause_end_map[c["plan_idx"]] = found
+
+        # 在原始子句（含软标点）上做拼接预览
+        combos = _all_cut_combos(len(u_cands), max_options=MAX_PLAN_OPTIONS_PER_UNIT)
+        criteria: dict[str, str] = {}
+        opt_map: dict[str, list[int]] = {}  # option_id -> 选中候选在原 text 中的全局 cand idx
+
+        full_preview = _soft_strip(unit_text)
+        criteria["o1"] = f"不拆开，整段作为一条气泡发：「{full_preview}」"
+        opt_map["o1"] = []
+
+        for oi, combo in enumerate(combos, start=2):
+            chosen_local = list(combo)
+            cut_ces = sorted({clause_end_map[c["plan_idx"]] for c in (u_cands[li] for li in chosen_local) if c["plan_idx"] in clause_end_map})
+            pieces: list[str] = []
+            prev = 0
+            for ce in cut_ces:
+                if ce + 1 > prev:
+                    seg = "".join(all_clauses[prev:ce + 1])
+                    pieces.append(_soft_strip(seg))
+                    prev = ce + 1
+            if prev < len(all_clauses):
+                tail_seg = "".join(all_clauses[prev:]).strip()
+                if tail_seg:
+                    pieces.append(tail_seg)
+
+            p_marks = "".join(MARKERS[c["plan_idx"]] if c["plan_idx"] < len(MARKERS) else f"#{c['plan_idx']}" for c in (u_cands[li] for li in chosen_local))
+            all_unit_marks = {MARKERS[c["plan_idx"]] for c in u_cands if c["plan_idx"] < len(MARKERS)}
+            p_mark_set = {m for m in p_marks}
+            if len(u_cands) > 1 and p_mark_set and p_mark_set == all_unit_marks:
+                label_desc = "本句内所有标号处都切"
+            elif len(chosen_local) == 1:
+                label_desc = f"只切标号 {p_marks} 处"
+            else:
+                label_desc = f"只切标号 {p_marks} 这几处"
+
+            preview_str = " / ".join(f"「{p}」" for p in pieces if p)
+            criteria[f"o{oi}"] = f"{label_desc}，分成 {len(pieces)} 条气泡：{preview_str}"
+            opt_map[f"o{oi}"] = [u_cands[li]["idx"] for li in chosen_local]
+
+        head = f"u{ui}"
+        questions[head] = DecisionChoiceQuestion(
+            instructions=(
+                f"下面是一条准备发给 QQ 群友的完整回复，其中第 {order_i} 个语句单元是要判断的对象"
+                f"（标号 ①②… 是全文统一的候选拆点位置）。"
+                f"只针对第 {order_i} 个语句单元选择拆分方案：把它拆成多条连续发送的聊天气泡，哪个方案最自然、最像真人群友说话？"
+                f"要求每条气泡读起来都是通顺完整的表达，不能把词组、修饰语或「如果…就」「虽然…但」等搭配从中间劈开。"
+                f"如果整段连在一起一口气读完最自然、或者拆开后会显得零碎生硬，就选「不拆开」。"
+            ),
+            criteria=criteria,
+        )
+        meta_by_head[head] = {
+            "unit_idx": ui,
+            "unit_text": unit_text,
+            "opt_map": opt_map,
+            "order_idx": order_i,
+        }
+
+    if not questions:
+        return None
+
+    # 构造带全局标号的 state 文本
+    state_parts: list[str] = []
+    selected_by_unit: dict[int, list[dict]] = {}
+    for c in selected:
+        selected_by_unit.setdefault(c["unit_idx"], []).append(c)
+
+    for ui, u in enumerate(hunits):
+        utext = u["text"]
+        if ui in selected_by_unit:
+            uc_sorted = sorted(selected_by_unit[ui], key=lambda x: x["idx"])
+            pos = 0
+            for c in uc_sorted:
+                fl = c["full_left"]
+                rel = utext.find(fl, pos)
+                if rel == -1:
+                    rel = utext.find(fl)
+                if rel != -1:
+                    endpos = rel + len(fl)
+                    state_parts.append(utext[pos:endpos])
+                    mark = MARKERS[c["plan_idx"]] if c["plan_idx"] < len(MARKERS) else f"({c['plan_idx'] + 1})"
+                    state_parts.append(f" {mark} ")
+                    pos = endpos
+            state_parts.append(utext[pos:])
+        else:
+            state_parts.append(utext)
+        state_parts.append("\n")
+    state = "".join(state_parts).rstrip("\n")
+
+    return questions, meta_by_head, state, selected
+
+
+def compute_marginal_scores(
+    answers: dict[str, dict],
+    meta_by_head: dict[str, dict],
+) -> dict[int, float] | None:
+    """把方案题的各方案概率汇总为每个全局候选下标的贝叶斯边际支持率 mA。"""
+    if not answers:
+        return None
+    marginal: dict[int, float] = {}
+    any_valid = False
+    for head, meta in meta_by_head.items():
+        ans = answers.get(head)
+        if not isinstance(ans, dict):
+            continue
+        probs = ans.get("probabilities")
+        if not isinstance(probs, dict):
+            continue
+        # 校验概率合法性
+        clean_probs = {}
+        for oid, pv in probs.items():
+            try:
+                fv = float(pv)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv) and 0.0 <= fv <= 1.0:
+                clean_probs[oid] = fv
+        if not clean_probs:
+            continue
+        total_p = sum(clean_probs.values())
+        if total_p <= 0:
+            continue
+        # 归一化避免浮点舍入误差导致总和 0.999999
+        norm_factor = 1.0 / total_p if abs(total_p - 1.0) > 1e-6 and total_p > 0.5 else 1.0
+        any_valid = True
+        opt_map = meta["opt_map"]
+        for oid, prob in clean_probs.items():
+            p_norm = prob * norm_factor
+            for gidx in opt_map.get(oid, []):
+                marginal[gidx] = marginal.get(gidx, 0.0) + p_norm
+
+    if not any_valid:
+        return None
+    return {k: round(v, 6) for k, v in marginal.items() if v > 0.0}
+
+
+# ---------------------------------------------------------------- systemone HTTP 通道（容错解析 choice）与桩通道兼容
+
+async def _find_systemone_provider(context: Any, provider_id: str) -> Any:
+    """在 AstrBot 运行时中定位带 httpx.AsyncClient 的 systemone 判断模型实例。"""
+    if context is None:
+        return None
+    pm = getattr(context, "provider_manager", None)
+    if pm is None:
+        return None
+
+    prov = None
     try:
         if provider_id:
-            prov = await manager.get_provider_by_id(provider_id)
-            return prov is not None
-        if getattr(manager, "curr_decision_provider_inst", None) is not None:
-            return True
-        insts = getattr(manager, "decision_provider_insts", None) or ()
-        return len(insts) > 0
+            inst_map = getattr(pm, "inst_map", None)
+            if isinstance(inst_map, dict) and provider_id in inst_map:
+                prov = inst_map[provider_id]
+            else:
+                getter = getattr(pm, "get_provider_by_id", None)
+                if callable(getter):
+                    prov = await getter(provider_id)
     except Exception:
-        return False
+        prov = None
 
-
-def _make_boolean_question(instructions: str, criteria: dict[str, str]) -> Any:
-    if DECISION_ENTITIES_AVAILABLE and DecisionBooleanQuestion is not None:
-        return DecisionBooleanQuestion(instructions=instructions, criteria=criteria)
-    return {"type": "noul", "instructions": instructions, "criteria": criteria}
-
-
-async def _ask_via_astrbot(
-    context: Any,
-    questions_spec: dict[str, tuple[str, dict[str, str]]],
-    state: str,
-    *,
-    provider_id: str,
-    timeout_s: float,
-) -> dict[str, float]:
-    """通过 AstrBot ``context.decision.ask`` 批量提问。"""
-    service = getattr(context, "decision", None)
-    if service is None:
-        raise RuntimeError("AstrBot context.decision 不可用")
-    payload = {
-        head: _make_boolean_question(instr, crit)
-        for head, (instr, crit) in questions_spec.items()
-    }
-    answers = await asyncio.wait_for(
-        service.ask(payload, state, provider_id=provider_id or None),
-        timeout=timeout_s,
-    )
-    scores: dict[str, float] = {}
-    for head in questions_spec:
-        ans = (answers or {}).get(head)
-        if ans is None:
-            continue
-        prob = getattr(ans, "probability", None)
-        if prob is None and isinstance(ans, dict):
-            prob = ans.get("noul", ans.get("probability"))
+    if prov is None:
+        # 未显式指定或找不到指定 id：取默认启用的 decision provider
         try:
-            scores[head] = float(prob)
-        except (TypeError, ValueError):
-            continue
-    return scores
-
-
-def _ask_via_http(
-    questions_spec: dict[str, tuple[str, dict[str, str]]],
-    state: str,
-    *,
-    url: str,
-    model: str,
-    key: str,
-    timeout_s: float,
-) -> dict[str, float]:
-    """显式配置了外部 jev_break_url 时的兼容兜底（不依赖其它插件）。"""
-    q_body = {
-        head: {"type": "noul", "instructions": instr, "criteria": crit}
-        for head, (instr, crit) in questions_spec.items()
-    }
-    body = json.dumps(
-        {"model": model or DEFAULT_MODEL, "state": state, "questions": q_body},
-        ensure_ascii=False,
-    ).encode("utf-8")
-    headers = {"Content-Type": "application/json", "User-Agent": "astrbot-plugin-smart-segment/jev"}
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
-    last_err: Exception | None = None
-    for attempt in range(2):
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            answers = (data or {}).get("answers") or {}
-            scores: dict[str, float] = {}
-            for head in questions_spec:
-                item = answers.get(head) or {}
-                try:
-                    scores[head] = float(item.get("noul"))
-                except (TypeError, ValueError):
-                    continue
-            return scores
-        except Exception as exc:  # noqa: BLE001
-            last_err = exc
-            if attempt == 0:
-                time.sleep(0.2)
-    raise RuntimeError(f"外部 Jev 请求失败: {last_err}")
-
-
-async def _ask_decision(
-    questions_spec: dict[str, tuple[str, dict[str, str]]],
-    state: str,
-    cfg: Any,
-    *,
-    context: Any = None,
-) -> dict[str, float] | None:
-    """优先走 AstrBot 判断模型；不可用且未配自定义 URL 时返回 None。"""
-    timeout_s = max(0.3, _cfg_int(cfg, "jev_break_timeout_ms", 1200, 300, 10000) / 1000.0)
-    provider_id = str(_cfg_get(cfg, "decision_provider_id", "") or "").strip()
-
-    if await _decision_provider_ready(context, provider_id):
-        try:
-            return await _ask_via_astrbot(
-                context,
-                questions_spec,
-                state,
-                provider_id=provider_id,
-                timeout_s=timeout_s,
-            )
+            insts = getattr(pm, "decision_provider_insts", None) or []
+            if insts:
+                prov = insts[0]
         except Exception:
-            logger.debug("[SmartSegment] AstrBot 判断模型调用失败，回退规则切分", exc_info=True)
+            prov = None
+
+    # 判断是否是 SystemOne HTTP provider（特征：有 base_url、model、client.post）
+    if prov is not None and getattr(prov, "base_url", None) and getattr(prov, "model", None) and hasattr(getattr(prov, "client", None), "post"):
+        return prov
+    return None
+
+
+def _to_systemone_payload_questions(questions: dict[str, Any]) -> dict[str, dict]:
+    payload_q: dict[str, dict] = {}
+    for head, q in questions.items():
+        payload_q[head] = {
+            "type": "choice",
+            "instructions": str(q.instructions).strip(),
+            "criteria": dict(q.criteria),
+        }
+    return payload_q
+
+
+async def _ask_plan_via_http_client(
+    provider: Any,
+    questions: dict[str, Any],
+    state: str,
+    timeout_s: float,
+) -> dict[str, dict] | None:
+    """复用 systemone provider 自带的 httpx.AsyncClient 与并发信号量发请求，容错解析 choice 响应。"""
+
+    async def _do() -> dict[str, dict] | None:
+        payload = {
+            "model": provider.model,
+            "state": state,
+            "questions": _to_systemone_payload_questions(questions),
+        }
+        resp = await provider.client.post(provider.base_url, json=payload)
+        resp.raise_for_status()
+        body = resp.json()
+        raw_answers = body.get("answers") if isinstance(body, dict) else None
+        if not isinstance(raw_answers, dict):
+            logger.warning(f"{LOG} 判断模型返回缺少 answers 字段，回退硬边界")
             return None
 
-    url = str(_cfg_get(cfg, "jev_break_url", "") or "").strip()
-    if not url:
-        return None
-    model = str(_cfg_get(cfg, "jev_break_model", "") or "").strip() or DEFAULT_MODEL
-    key = str(_cfg_get(cfg, "jev_break_api_key", "") or "").strip()
+        out: dict[str, dict] = {}
+        for head in questions:
+            ra = raw_answers.get(head)
+            if not isinstance(ra, dict):
+                logger.warning(f"{LOG} 判断模型缺少题目 {head} 的答案，回退硬边界")
+                return None
+            probs = ra.get("probabilities")
+            choice = ra.get("choice")
+            if not isinstance(probs, dict) or not probs or not isinstance(choice, str) or choice not in probs:
+                logger.warning(f"{LOG} 题目 {head} 概率格式无效，回退硬边界")
+                return None
+            # 不强制要求服务端返回 confidence（Moark choice 不返回该字段）
+            out[head] = {
+                "type": "choice",
+                "choice": choice,
+                "probabilities": {str(k): float(v) for k, v in probs.items()},
+            }
+        return out
+
     try:
-        return await asyncio.to_thread(
-            _ask_via_http,
-            questions_spec,
-            state,
-            url=url,
-            model=model,
-            key=key,
-            timeout_s=timeout_s,
-        )
-    except Exception:
-        logger.debug("[SmartSegment] 外部 Jev 断句不可用，回退规则切分", exc_info=True)
+        sem = getattr(provider, "request_semaphore", None)
+        if sem is not None and hasattr(sem, "__aenter__"):
+            async with sem:
+                return await asyncio.wait_for(_do(), timeout=timeout_s)
+        return await asyncio.wait_for(_do(), timeout=timeout_s)
+    except Exception as exc:
+        logger.debug(f"{LOG} 方案选择题 HTTP 调用失败/超时（{exc!r}），回退纯硬边界")
         return None
 
 
-# ---------------------------------------------------------------- 能力 1：聊天软边界语义打分
+async def _ask_plan_via_context_decision(
+    context: Any,
+    questions: dict[str, Any],
+    state: str,
+    provider_id: str,
+    timeout_s: float,
+) -> dict[str, dict] | None:
+    """回退通道：当环境提供 `context.decision.ask`（如单元测试桩或非 systemone 决策接口）时调用。"""
+    dec = getattr(context, "decision", None)
+    if dec is None or not callable(getattr(dec, "ask", None)):
+        return None
 
-def _soft_boundary_state(clauses: list[list[Any]], candidate_indices: list[int]) -> str:
-    parts: list[str] = []
-    mark_map = {idx: MARKERS[k] for k, idx in enumerate(candidate_indices)}
-    for i, (text, _kind) in enumerate(clauses):
-        parts.append(text)
-        if i in mark_map:
-            parts.append(f" {mark_map[i]} ")
-    return "".join(parts)
+    async def _do():
+        kwargs = {}
+        if provider_id:
+            kwargs["provider_id"] = provider_id
+        return await dec.ask(questions, state, **kwargs)
 
+    try:
+        raw = await asyncio.wait_for(_do(), timeout=timeout_s)
+        if not isinstance(raw, dict):
+            return None
+        out: dict[str, dict] = {}
+        for head, ans in raw.items():
+            if isinstance(ans, dict):
+                # 已是字典格式（兼容简单测试桩直接返回 {"u0": {"probabilities": {...}}}）
+                out[head] = ans
+                continue
+            probs = getattr(ans, "probabilities", None)
+            choice = getattr(ans, "choice", None)
+            if isinstance(probs, dict):
+                out[head] = {"type": "choice", "choice": choice, "probabilities": dict(probs)}
+        return out if out else None
+    except Exception as exc:
+        logger.debug(f"{LOG} context.decision.ask 方案题调用失败（{exc!r}），回退纯硬边界")
+        return None
+
+
+# ---------------------------------------------------------------- 主入口：软切边际支持率计算
 
 async def score_soft_cuts_async(
     text: str,
@@ -366,404 +518,85 @@ async def score_soft_cuts_async(
     *,
     context: Any = None,
 ) -> dict[int, float] | None:
-    """为普通单行聊天文本里的 `，；：` 候选边界做语义打分。
+    """V8 唯一软切打分入口：方案选择题 → 贝叶斯边际支持率。
 
     Returns:
-        ``{clause_idx: prob}`` 映射；未触发、未启用或异常时返回 ``None``。
+        ``{cand_idx: mA}``；``mA`` 为支持在该下标切开的方案总概率（0~1）。
+        未开启、无软候选、超时或异常时返回 ``None``（上层只做纯硬边界切分）。
     """
     if not _cfg_bool(cfg, "jev_break_enabled", False):
-        return None
-    mode = str(_cfg_get(cfg, "jev_mode", "smart") or "smart").strip().lower()
-    if mode != "smart":
         return None
     body = _clean(text)
-    min_len = _cfg_int(cfg, "jev_min_len", 20, 10, 120)
-    if not body or "\n" in body or len(body) < min_len or len(body) > 160:
+    if not body:
         return None
-    if segmenter.is_structured(body):
-        return None
+    min_len = _cfg_int(cfg, "jev_min_len", 6, 0, 40)
+    if len(body) < min_len:
+        # 极短句本身几乎没有多子句意义，但仍先走 extract_soft_candidates 看有没有合格软候选
+        pass
 
     provider_id = str(_cfg_get(cfg, "decision_provider_id", "") or "").strip()
-    cache_key = f"{provider_id}|{body}"
+    tilde_min = _cfg_int(cfg, "tilde_merge_min_chars", 5, 0, 12)
+    struct_enabled = _cfg_bool(cfg, "structured_enabled", True)
+    budget = _cfg_int(cfg, "max_plan_candidates_total", MAX_PLAN_CANDIDATES_TOTAL, 6, 120)
+    cache_key = f"{provider_id}|v8_bma|{tilde_min}|{struct_enabled}|{budget}|{body}"
+
     with _cache_lock:
-        if cache_key in _soft_cache:
-            return _soft_cache[cache_key]
+        if cache_key in _plan_cache:
+            return _plan_cache[cache_key]
 
-    masked, spans = segmenter.protect(body)
-    clauses = segmenter._line_clauses(masked, spans)
-    soft_indices = [
-        i for i in range(len(clauses) - 1)
-        if clauses[i][1] in ("weak", "strong", "soft")
-    ]
-    # V7：只要有 >=1 处候选软边界就交由 Jev 判定是否过关（不再要求至少 2 处，避免单逗号长句裸奔硬切）
-    if not soft_indices:
-        return None
-    if len(soft_indices) > MAX_SOFT_CANDIDATES:
-        soft_indices = soft_indices[:MAX_SOFT_CANDIDATES]
+    built = build_plan_questions(body, cfg)
+    if built is None:
+        return {}
+    questions, meta_by_head, state, _selected = built
 
-    state = _soft_boundary_state(clauses, soft_indices)
-    questions_spec: dict[str, tuple[str, dict[str, str]]] = {}
-    for k, _idx in enumerate(soft_indices):
-        marker = MARKERS[k]
-        questions_spec[f"s{k}"] = (
-            (
-                f"下面是一条准备发给群友的聊天回复，标号 ①②… 标出了标点后的候选拆分位置。"
-                f"只判断标号 {marker} 这一处：在这里拆成前后两条独立发送的聊天气泡是否自然？"
-                f"要求：前后各自语意完整、属于自然停顿/补充/话题或视角切换时判 true；"
-                f"若会把「虽然…但是」「如果…就」「因为…所以」「不仅…还」或动宾/修饰短语截断，"
-                f"或拆开后一截像半句话没说完，判 false。不要评判其它标号。"
-            ),
-            {
-                "true": f"在 {marker} 处拆成两条气泡自然",
-                "false": f"在 {marker} 处拆开不自然或截断语义",
-            },
+    timeout_ms = _cfg_int(cfg, "jev_break_timeout_ms", 2500, 300, 15000)
+    timeout_s = timeout_ms / 1000.0
+
+    raw_answers = None
+    sysone_prov = await _find_systemone_provider(context, provider_id)
+    if sysone_prov is not None:
+        raw_answers = await _ask_plan_via_http_client(sysone_prov, questions, state, timeout_s)
+
+    if raw_answers is None:
+        # HTTP 通道不可用/失败时，尝试 context.decision 回退通道（测试桩或非 systemone provider）
+        raw_answers = await _ask_plan_via_context_decision(
+            context, questions, state, provider_id, timeout_s
         )
 
-    raw_scores = await _ask_decision(questions_spec, state, cfg, context=context)
-    if not raw_scores:
+    if raw_answers is None:
+        with _cache_lock:
+            if len(_plan_cache) >= _CACHE_LIMIT:
+                _plan_cache.clear()
+            _plan_cache[cache_key] = None
         return None
 
-    mapped: dict[int, float] = {}
-    for k, clause_idx in enumerate(soft_indices):
-        sc = raw_scores.get(f"s{k}")
-        if sc is not None:
-            mapped[clause_idx] = sc
-    if not mapped:
+    marginal = compute_marginal_scores(raw_answers, meta_by_head)
+    if marginal is None:
+        with _cache_lock:
+            if len(_plan_cache) >= _CACHE_LIMIT:
+                _plan_cache.clear()
+            _plan_cache[cache_key] = None
         return None
 
     with _cache_lock:
-        if len(_soft_cache) >= CACHE_LIMIT:
-            _soft_cache.clear()
-        _soft_cache[cache_key] = mapped
+        if len(_plan_cache) >= _CACHE_LIMIT:
+            _plan_cache.clear()
+        _plan_cache[cache_key] = marginal
 
     if _cfg_bool(cfg, "debug_log", False):
-        summary = ", ".join(f"{MARKERS[k]}={mapped[idx]:.2f}" for k, idx in enumerate(soft_indices) if idx in mapped)
-        logger.info("[SmartSegment] Jev 软边界打分: %s", summary)
-    return mapped
-
-
-# ---------------------------------------------------------------- 能力 2：过长无标点段安全切分
-
-def _apply_masked_cuts(masked: str, spans: list[str], accepted_pos: list[int]) -> list[str]:
-    """按遮蔽下标切分并还原，清理末尾软标点并兜底合并极短片段。"""
-    if not accepted_pos:
-        return [segmenter.restore(masked, spans).strip()]
-    parts: list[str] = []
-    prev = 0
-    for pos in sorted(accepted_pos):
-        seg = segmenter.restore(masked[prev:pos], spans).strip().rstrip("，、；： ")
-        prev = pos
-        if seg:
-            parts.append(seg)
-    tail = segmenter.restore(masked[prev:], spans).strip()
-    if tail:
-        parts.append(tail)
-
-    merged: list[str] = []
-    for piece in parts:
-        if merged and len(piece) < 5:
-            merged[-1] += piece
-        else:
-            merged.append(piece)
-    return merged
-
-
-_URL_RE = re.compile(r"https?://\S+")
-
-
-def _overlong_eligible(piece: str, min_len: int) -> bool:
-    if not piece or "\n" in piece or len(piece) < min_len:
-        return False
-    if "```" in piece:
-        return False
-    # 去掉 URL 后的可读文字仍达到阈值才切，避免短文配长链接误触发
-    plain = _URL_RE.sub("", piece).strip()
-    return len(plain) >= min_len
-
-
-# 仅防止切出孤字/残词碎片（不设 14 字这类会误杀真人短原子句的高下限：真人消息近一半 <=14 字）
-MIN_OVERLONG_SEG_BODY_CHARS = 3
-
-
-def _prefix_matches_blocked(right_text: str, blocked_prefixes: list[str]) -> bool:
-    """判断候选切点右侧文本是否紧接主分段已处理过的标点软边界（避免与主分段重复切割）。"""
-    rt = str(right_text or "").lstrip("，、；： \t").strip()
-    if len(rt) < 3:
-        return False
-    for bp in blocked_prefixes or []:
-        b_norm = str(bp or "").lstrip("，、；： \t").strip()
-        if len(b_norm) < 3:
-            continue
-        k = min(6, len(b_norm))
-        if rt[:k] == b_norm[:k]:
-            return True
-    return False
-
-
-def _split_respects_min_crumb_guard(masked: str, spans: list[str], positions: list[int]) -> list[str] | None:
-    """切分并仅做「孤字/残词」级防碎片校验（正文 >=3 字即可，允许 4~13 字的自然短原子句）。"""
-    res = _apply_masked_cuts(masked, spans, positions)
-    if len(res) <= 1:
-        return None
-    for s in res:
-        if segmenter._body_len(s) < MIN_OVERLONG_SEG_BODY_CHARS:
-            return None
-    return res
-
-
-async def split_overlong_pieces_async(
-    pieces: list[str],
-    cfg: Any,
-    *,
-    context: Any = None,
-    cap_max: int = 16,
-    blocked_prefixes: list[str] | None = None,
-) -> list[str]:
-    """对真正超长的无换行片段做 Jev 语义补刀（V7.2：不碰主分段标点边界、不设短句字数禁令）。
-
-    设计原则（依据真人语料标定：47% 真人消息 <=14 字，81% 连续连发序列含 <=13 字短气泡）：
-    1. **边界归属分工，不推翻主分段**：`blocked_prefixes` 传入主分段已处理过的标点软边界右侧前缀
-       （无论主分段当时判过关已切、还是判不过关保留），补刀一律不再碰这些标点位置，只评估
-       主分段未覆盖的**无标点气口**（语气助词后、连词前等），自然杜绝「换宽松题重问同一批逗号」；
-    2. **不拿字数卡短原子句**：取消 `<14 字放弃切分` 的硬限制——真人短句（4~13 字甚至 2~4 字完整短句）
-       只要 Jev 判定边界语义自然（`score >= jev_threshold`）就允许切出；本地只保留最低「≥3 字」
-       防孤字/残词兜底，绝不用长度下限杀掉正常短气泡；
-    3. **补刀 prompt 明确承认短原子句合法**：要求拆开处语义停顿自然、每段是独立完整的表达，
-       但明确「自然完整的短句/短反应句同样允许，不因字数短而判 false」，只禁截断与残缺承接。
-    """
-    if not pieces or not _cfg_bool(cfg, "jev_break_enabled", False):
-        return pieces
-    min_piece_len = _cfg_int(cfg, "jev_piece_len", 72, 20, 200)
-    threshold = _cfg_int(cfg, "jev_break_threshold", 82, 50, 99) / 100.0
-    provider_id = str(_cfg_get(cfg, "decision_provider_id", "") or "").strip()
-    blocked_key = "|".join(sorted(str(b or "")[:8] for b in (blocked_prefixes or [])))
-
-    out: list[str] = []
-    asked_count = 0
-    for piece in pieces:
-        if not _overlong_eligible(piece, min_piece_len) or asked_count >= 2 or len(out) >= cap_max:
-            out.append(piece)
-            continue
-
-        body = _clean(piece)
-        cache_key = f"{provider_id}|overlong_v7_2|{int(threshold * 100)}|{blocked_key}|{body}"
-        with _cache_lock:
-            cached = _overlong_cache.get(cache_key)
-            has_cache = cache_key in _overlong_cache
-        if has_cache:
-            out.extend(cached if cached else [piece])
-            continue
-
-        masked, spans, mpos = _candidates_masked(body, limit=MAX_OVERLONG_CANDIDATES)
-        if blocked_prefixes and mpos:
-            mpos = [
-                pos for pos in mpos
-                if not _prefix_matches_blocked(segmenter.restore(masked[pos:], spans), blocked_prefixes)
-            ]
-        if not mpos:
-            out.append(piece)
-            continue
-
-        asked_count += 1
-        state_parts, prev = [], 0
-        for idx, pos in enumerate(mpos):
-            state_parts.append(segmenter.restore(masked[prev:pos], spans))
-            state_parts.append(f" {MARKERS[idx]} ")
-            prev = pos
-        state_parts.append(segmenter.restore(masked[prev:], spans))
-        state = "".join(state_parts)
-
-        questions_spec: dict[str, tuple[str, dict[str, str]]] = {}
-        for idx in range(len(mpos)):
-            marker = MARKERS[idx]
-            questions_spec[f"c{idx}"] = (
-                (
-                    f"下面是一段较长的聊天文字，用 ①②③ 标出了若干候选断开位置。只判断标号 {marker} 这一处："
-                    f"在这里把原话拆成前后两条独立发送的聊天气泡是否自然？"
-                    f"要求：拆开处是自然的气口停顿，前后各自意思完整、不截断词或固定搭配，也不是承接上文才听得懂的半截句；"
-                    f"注意：自然完整的短句或短反应句（哪怕只有几个字）完全可以单独发成一条，不要仅因为字数短就判 false；"
-                    f"但如果拆出来像半句话没说完或缺主语谓语意思不全，则判 false。不要评判其它标号。"
-                ),
-                {
-                    "true": f"在 {marker} 处断开自然且各自意思完整",
-                    "false": f"在 {marker} 处拆开截断语义或成半句话",
-                },
+        try:
+            summary = ", ".join(
+                f"#{idx}={sc:.2f}" for idx, sc in sorted(marginal.items(), key=lambda x: -x[1])[:6]
             )
-
-        raw_scores = await _ask_decision(questions_spec, state, cfg, context=context)
-        if not raw_scores:
-            out.append(piece)
-            continue
-
-        hits = []
-        for idx, pos in enumerate(mpos):
-            sc = raw_scores.get(f"c{idx}", 0.0)
-            if sc >= threshold:
-                hits.append((sc, pos, MARKERS[idx]))
-
-        # 贪心按分数从高到低挑选切点：仅拒绝会产生 <3 字孤字残渣的组合（允许正常短句气泡）
-        hits.sort(key=lambda x: -x[0])
-        max_new_cuts = max(1, min(3, cap_max - len(out)))
-        accepted_pos: list[int] = []
-        hit_by_pos = {pos: (sc, mk) for sc, pos, mk in hits}
-        for _sc, pos, _mk in hits:
-            if len(accepted_pos) >= max_new_cuts:
-                break
-            trial = sorted(accepted_pos + [pos])
-            if _split_respects_min_crumb_guard(masked, spans, trial) is not None:
-                accepted_pos = trial
-
-        split_result = (
-            _split_respects_min_crumb_guard(masked, spans, accepted_pos) if accepted_pos else None
-        )
-        if split_result is None:
-            with _cache_lock:
-                if len(_overlong_cache) >= CACHE_LIMIT:
-                    _overlong_cache.clear()
-                _overlong_cache[cache_key] = None
-            out.append(piece)
-            continue
-
-        with _cache_lock:
-            if len(_overlong_cache) >= CACHE_LIMIT:
-                _overlong_cache.clear()
-            _overlong_cache[cache_key] = split_result
-
-        if _cfg_bool(cfg, "debug_log", False):
-            chosen = [hit_by_pos[p] for p in sorted(accepted_pos) if p in hit_by_pos]
-            logger.info(
-                "[SmartSegment] Jev 过长段切分 %s -> %s",
-                ", ".join(f"{mk}={sc:.2f}" for sc, mk in chosen),
-                [s[:24] for s in split_result],
-            )
-        out.extend(split_result)
-
-    return out
+            logger.info(f"{LOG} V8 软切边际支持率: {summary}")
+        except Exception:
+            pass
+    return marginal
 
 
-# 兼容旧调用名的同步封装
-def refine(text: str, base_pieces: list[str], cfg: Any) -> list[str]:
-    """仅保留兼容；主流程请用 ``score_soft_cuts_async`` 与 ``split_overlong_pieces_async``。"""
-    if not _cfg_bool(cfg, "jev_break_enabled", False):
-        return base_pieces
-    url = str(_cfg_get(cfg, "jev_break_url", "") or "").strip()
-    if not url:
-        return base_pieces
-    try:
-        return asyncio.run(split_overlong_pieces_async(base_pieces, cfg, context=None))
-    except Exception:
-        return base_pieces
-
-
-MAX_MULTILINE_CANDIDATES = 12
-
-
-async def score_lines_soft_cuts_async(
-    text: str,
-    cfg: Any,
-    *,
-    context: Any = None,
-) -> list[dict[int, float] | None] | None:
-    """V7 多行聊天软边界批量打分：**合并成一次 Jev `ask` 请求**完成所有非空行的候选评分。
-
-    返回与「非空行序列」一一对应的列表 `line_scores`：
-    - 某行元素为 `dict`（含 `{}`）：表示该行已进入 Jev 准入模式，`segment` 只切该行分数达标的软边界；
-      行内候选为空时也返回 `{}`，保证不会退化到字数硬切；
-    - 某行元素为 `None`：表示该行因异常未获得有效结果（由调用方决定是否降级到保守本地准入）；
-    - 返回顶层 `None` 仅当 Jev 未启用或整次调用失败（调用方统一走保守本地降级）。
-    """
-    if not _cfg_bool(cfg, "jev_break_enabled", False):
-        return None
-    mode = str(_cfg_get(cfg, "jev_mode", "smart") or "smart").strip().lower()
-    if mode != "smart":
-        return None
-    body = str(text or "").strip()
-    if not body or "\n" not in body or segmenter.is_structured(body):
-        return None
-
-    provider_id = str(_cfg_get(cfg, "decision_provider_id", "") or "").strip()
-    cache_key = f"{provider_id}|multiline_v7|{body}"
-    with _cache_lock:
-        if cache_key in _soft_cache:
-            return _soft_cache[cache_key]
-
-    min_len = _cfg_int(cfg, "jev_min_len", 20, 10, 120)
-    raw_lines = body.replace("\r\n", "\n").split("\n")
-    non_empty = [ln.strip() for ln in raw_lines if ln.strip()]
-    line_clause_map: list[list[list[Any]]] = []
-    candidates_per_line: list[list[int]] = []
-    total_cands = 0
-    for ln in non_empty:
-        masked, spans = segmenter.protect(ln)
-        clauses = segmenter._line_clauses(masked, spans)
-        soft_indices = [i for i in range(len(clauses) - 1) if clauses[i][1] in ("weak", "strong", "soft")]
-        if len(ln) < min_len:
-            soft_indices = []
-        soft_indices = soft_indices[:MAX_SOFT_CANDIDATES]
-        # 全局候选数预算限制（最多 MAX_MULTILINE_CANDIDATES），按行前顺序优先；被预算截断的行返回 {} 进入严格 Jev 准入（不乱切）
-        if total_cands + len(soft_indices) > MAX_MULTILINE_CANDIDATES:
-            soft_indices = soft_indices[: max(0, MAX_MULTILINE_CANDIDATES - total_cands)]
-        total_cands += len(soft_indices)
-        line_clause_map.append(clauses)
-        candidates_per_line.append(soft_indices)
-
-    # 全局编号 ①.. 拼进一段多行 state，一次 ask 完成所有问题
-    flat: list[tuple[int, int]] = []  # (line_idx, clause_idx)
-    state_lines: list[str] = []
-    for li, (ln, clauses, s_idx) in enumerate(zip(non_empty, line_clause_map, candidates_per_line)):
-        if not s_idx:
-            state_lines.append(ln)
-            continue
-        parts: list[str] = []
-        # 按当前行内候选在 flat 中的全局序号分配标号
-        line_mark = {}
-        for c_idx in s_idx:
-            line_mark[c_idx] = MARKERS[len(flat)]
-            flat.append((li, c_idx))
-        for ci, (txt, _k) in enumerate(clauses):
-            parts.append(txt)
-            if ci in line_mark:
-                parts.append(f" {line_mark[ci]} ")
-        state_lines.append("".join(parts))
-
-    state = "\n".join(state_lines)
-    questions_spec: dict[str, tuple[str, dict[str, str]]] = {}
-    for k in range(len(flat)):
-        marker = MARKERS[k]
-        questions_spec[f"s{k}"] = (
-            (
-                f"下面是一条准备发给群友的多行聊天回复（按换行分段），标号 ①②… 标出了某一行内的候选拆分位置。"
-                f"只判断标号 {marker} 这一处：在同一行内，把标号前后的内容拆成两条独立发送的聊天气泡是否自然？"
-                f"要求：前后各自语意完整、属于自然停顿/补充/话题或视角切换时判 true；"
-                f"若会把「虽然…但是」「如果…就」「因为…所以」或动宾/修饰短语截断，或拆开后像半句话没说完，判 false。不要评判其它标号。"
-            ),
-            {
-                "true": f"在 {marker} 处拆成两条气泡自然",
-                "false": f"在 {marker} 处拆开不自然或截断语义",
-            },
-        )
-
-    if not flat:
-        # 全部行统一返回 {} 进入严格 Jev 准入模式（不乱切）
-        out_empty = [{} for _ in non_empty]
-        with _cache_lock:
-            if len(_soft_cache) >= CACHE_LIMIT:
-                _soft_cache.clear()
-            _soft_cache[cache_key] = out_empty
-        return out_empty
-
-    raw_scores = await _ask_decision(questions_spec, state, cfg, context=context)
-    if not raw_scores:
-        return None
-
-    out_scores: list[dict[int, float] | None] = [dict() for _ in non_empty]
-    for k, (li, c_idx) in enumerate(flat):
-        val = raw_scores.get(f"s{k}")
-        if val is not None and li < len(out_scores) and out_scores[li] is not None:
-            out_scores[li][c_idx] = val
-
-    with _cache_lock:
-        if len(_soft_cache) >= CACHE_LIMIT:
-            _soft_cache.clear()
-        _soft_cache[cache_key] = out_scores
-    return out_scores
+__all__ = [
+    "build_plan_questions",
+    "clear_cache",
+    "compute_marginal_scores",
+    "score_soft_cuts_async",
+]

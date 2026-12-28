@@ -481,6 +481,25 @@ class ProactiveDeliveryController:
         ]
         full_text = "\n".join(text_parts).strip()
 
+        # V8 防二次分段：若本链文本正是本事件刚刚在 on_decorating_result 切好产出的结果，
+        # 直接按原样交给下游发送（由内置 RespondStage 逐段发送），绝不再拼回全文重切/重问 Jev。
+        try:
+            cur_event = self._safe_current_event()
+            done_texts = cur_event.get_extra("_smart_segment_done_texts", None) if cur_event is not None else None
+            if isinstance(done_texts, list) and text_parts:
+                remaining_done = list(done_texts)
+                matched_all = True
+                for tp in text_parts:
+                    if tp in remaining_done:
+                        remaining_done.remove(tp)
+                    else:
+                        matched_all = False
+                        break
+                if matched_all:
+                    return await self._pass_through(orig_send, core_context, session, message_chain)
+        except Exception:
+            pass
+
         # 连续工具纯文本调用之间（20s 内）即使文本较短，也补一个打字衔接间隔避免零间隔连发
         if (
             full_text
