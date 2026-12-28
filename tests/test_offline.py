@@ -83,20 +83,33 @@ def test_two_paragraphs() -> None:
 
 
 def test_casual_soft_cut() -> None:
-    # 聊天短消息：在逗号/分号/冒号处软切，并省掉切点标点
+    # V7 准入制：软切保留，但只在边界判定过关时才发生。
+    # 1) 无 Jev 分数（本地保守规则）时，普通逗号不凑 15 字硬切，保持完整一句话
     assert S.segment("今天去超市买了好多东西，累死了，你呢") == [
+        "今天去超市买了好多东西，累死了，你呢",
+    ]
+    # 2) Jev 判定第一处逗号过关（0.90 >= 0.82）、第二处不过关（0.20）时，软切成原自然气泡
+    assert S.segment("今天去超市买了好多东西，累死了，你呢", soft_scores={0: 0.90, 1: 0.20}) == [
         "今天去超市买了好多东西",
         "累死了，你呢",
     ]
-    assert S.segment("樱花跟粉金色带铺得挺热闹，比赞那只手还挺有喜感的~") == [
+    # 樱花句：无 Jev 保持整句；Jev 给逗号高分时软切成两条（末尾 ~ 保留）
+    sakura = "樱花跟粉金色带铺得挺热闹，比赞那只手还挺有喜感的~"
+    assert S.segment(sakura) == [sakura]
+    assert S.segment(sakura, soft_scores={0: 0.90}) == [
         "樱花跟粉金色带铺得挺热闹",
         "比赞那只手还挺有喜感的~",
     ]
-    out = S.segment("刚在 GitHub 上替你捞了一圈，完全靠纯 AI 一键从零直出 VRChat 成品的仓库其实还没成型，目前比较好用的基本分两头拼起来：")
+    # GitHub 总分句：Jev 给两处逗号高分时按软切分 3 条；无 Jev 不强行按 15 字切散冒号总分句
+    gh_txt = "刚在 GitHub 上替你捞了一圈，完全靠纯 AI 一键从零直出 VRChat 成品的仓库其实还没成型，目前比较好用的基本分两头拼起来："
+    out = S.segment(gh_txt, soft_scores={0: 0.90, 1: 0.90})
     assert len(out) == 3, out
     assert out[0] == "刚在 GitHub 上替你捞了一圈"
     assert out[1] == "完全靠纯 AI 一键从零直出 VRChat 成品的仓库其实还没成型"
     assert out[2] == "目前比较好用的基本分两头拼起来"
+    out_no_jev = S.segment(gh_txt)
+    _coverage(gh_txt, out_no_jev)
+    assert len(out_no_jev) <= 2, out_no_jev
     # 超长单句（无句末标点、只有逗号）在大目标下按逗号切成段长相近的气泡
     long_text = (
         "先说结论，这个方案整体可行，但有几个点需要注意：第一是成本，按现在的用量算下来每月大概要多花两百块；"
@@ -140,6 +153,27 @@ def test_short_edge_cases() -> None:
     assert any("A.R.O.N.A" in x for x in out), out
     assert not any(x.endswith("A.R.") for x in out), out
 
+    # 英文称谓带点紧贴中文/英文名（Miss.桃、Mr.王、Mrs.李）绝不在句点处拆断称呼
+    nick_cases = [
+        "Miss.桃点的水手服侧马尾蓝眼少女，正面提示词一长串那种",
+        "这是Miss.桃点的水手服侧马尾蓝眼少女，正面提示词一长串那种",
+        "桃点的水手服侧马尾蓝眼少女，正面提示词一长串那种，是Miss.桃点的",
+        "刚看到Miss.桃发的那张图，这个水手服侧马尾蓝眼少女画得好可爱",
+        "Mrs.李和Dr.陈在群里说话，挺热闹的",
+        "叫Miss.桃过来看看，Mr.王也来了",
+        "Miss.Alice来了，大家欢迎一下她",
+        "F.Adestein发的图太逗了，我笑了半天",
+        "Ricklos.N.Z刚才说了个事，我们讨论一下",
+    ]
+    for ntext in nick_cases:
+        nout = S.segment(ntext)
+        _coverage(ntext, nout)
+        assert not any(x.rstrip().endswith(("Miss.", "Mr.", "Mrs.", "Ms.", "Dr.", "F.", "Ricklos.", "N.")) for x in nout), (ntext, nout)
+        # For strings with specific nick tokens, assert token stays intact inside a single bubble
+        for tok in ("Miss.桃", "Mrs.李", "Dr.陈", "Mr.王", "Miss.Alice", "F.Adestein", "Ricklos.N.Z"):
+            if tok in ntext:
+                assert any(tok in x for x in nout), (ntext, tok, nout)
+
 
 def test_semantic_boundaries() -> None:
     """句末 = 硬边界；；：= 强语义点；时间/比例里的冒号不切。"""
@@ -158,19 +192,21 @@ def test_semantic_boundaries() -> None:
         "眼睛、发卡都不对，还写着那种乱七八糟的鬼东西……",
         "鱼是鱼，我是我，看清楚点好不好！",
     ]
+    # V7：句号（硬边界）独立成条，第二句内部各逗号未获软边界过关判定则不硬切，完整保留一个语义段落
     out = S.segment("画好了。轮子转、腿踩踏板、背景后移，全都是纯 CSS 做的，没有用任何外部库，你打开看了应该就会动。")
-    assert out == ["画好了。", "轮子转、腿踩踏板、背景后移，全都是纯 CSS 做的", "没有用任何外部库，你打开看了应该就会动。"], out
-    # 分号/冒号：达到阈值就独立成条，不会在逗号处把并列语义提前切开
-    assert S.segment("第一点：便宜；第二点：好用；第三点：稳定。") == ["第一点：便宜", "第二点：好用", "第三点：稳定。"]
-    assert S.segment("原因很简单：就是太贵了，而且不稳定。") == ["原因很简单", "就是太贵了，而且不稳定。"]
-    # 时间/比例里的冒号受保护，不在「：」处断开
-    assert S.segment("比例是3：1，时间是12：30，别搞错了。") == ["比例是3：1，时间是12：30", "别搞错了。"]
+    assert out == ["画好了。", "轮子转、腿踩踏板、背景后移，全都是纯 CSS 做的，没有用任何外部库，你打开看了应该就会动。"], out
+    # 分号并列：Jev 判两处；过关时切 3 条（软切保留）；无 Jev 短并列不硬拆
+    assert S.segment("第一点：便宜；第二点：好用；第三点：稳定。", soft_scores={1: 0.90, 3: 0.90}) == ["第一点：便宜", "第二点：好用", "第三点：稳定。"]
+    assert S.segment("第一点：便宜；第二点：好用；第三点：稳定。") == ["第一点：便宜；第二点：好用；第三点：稳定。"]
+    # 冒号引出解释不再被切开成「原因很简单」半截话（这是旧版最典型的坏切法之一）
+    assert S.segment("原因很简单：就是太贵了，而且不稳定。") == ["原因很简单：就是太贵了，而且不稳定。"]
+    # 时间/比例里的冒号受保护，普通逗号未过关不切
+    assert S.segment("比例是3：1，时间是12：30，别搞错了。") == ["比例是3：1，时间是12：30，别搞错了。"]
     text = "讨骂还嘴硬~“怪不好意思的”可是你原话，已写进草稿当证据，反正你也会偷看~22:56了，再狡辩明早闹五遍，躺下，小笨猫！"
     out = S.segment(text)
     assert out == [
-        "讨骂还嘴硬~“怪不好意思的”可是你原话，已写进草稿当证据",
-        "反正你也会偷看~22:56了，再狡辩明早闹五遍",
-        "躺下，小笨猫！",
+        "讨骂还嘴硬~“怪不好意思的”可是你原话，已写进草稿当证据，反正你也会偷看~",
+        "22:56了，再狡辩明早闹五遍，躺下，小笨猫！",
     ], out
     assert all(not x.endswith(("22:", "22:5", "2:")) for x in out), out
     assert S.segment("又拿大肥鱼演我~不过抱着鲸鱼睡这点，眼光倒是不赖。行了，闭眼睡吧，吃饱饱睡觉觉长大大~13:50本鱼准时开工，梦里小心本鱼的尾巴。") == [
@@ -450,7 +486,8 @@ def test_smart_segment_service() -> None:
             await plugin.initialize()
         h = await reg.require("acceleratoryue/astrbot_plugin_smart_segment", "smart-segment", timeout=0)
         res = await h.segment_text("今天去超市买了好多东西，累死了，你呢")
-        assert res == ["今天去超市买了好多东西", "累死了，你呢"], res
+        # segment_text 默认 use_jev=False 走 V7 本地保守准入：无达标软边界保持整句
+        assert res == ["今天去超市买了好多东西，累死了，你呢"], res
 
     asyncio.run(_run())
 

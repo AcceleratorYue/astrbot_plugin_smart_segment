@@ -64,7 +64,7 @@ try:
 except ImportError:  # pragma: no cover - 极简测试桩环境
     TextPart = None  # type: ignore[assignment]
 
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 LOG = "[SmartSegment]"
 
 # 高优先级的插件先跑。本插件要处理"最终真的会被发出去"的文本，所以排在
@@ -287,10 +287,23 @@ class SmartSegmentPlugin(Star):
                 logger.debug(f"{LOG} Jev 软边界打分异常，回退规则", exc_info=True)
                 soft_scores = None
 
+        soft_scores_by_line = None
+        if jev_on and "\n" in text and not is_structured_text(text):
+            try:
+                soft_scores_by_line = await jev_break.score_lines_soft_cuts_async(
+                    text, self._config, context=self.context
+                )
+                if soft_scores_by_line is not None:
+                    jev_used = True
+            except Exception:
+                logger.debug(f"{LOG} 多行 Jev 软边界打分异常，回退保守本地准入", exc_info=True)
+                soft_scores_by_line = None
+
         pieces = segment(
             text,
             **seg_kwargs,
             soft_scores=soft_scores,
+            soft_scores_by_line=soft_scores_by_line,
             jev_threshold=self._int("jev_break_threshold", 82, 50, 99) / 100.0,
             jev_veto=self._int("jev_veto_threshold", 35, 0, 70) / 100.0,
         )

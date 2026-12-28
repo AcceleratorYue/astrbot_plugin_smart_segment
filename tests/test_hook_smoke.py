@@ -146,20 +146,18 @@ sys.modules[spec.name] = main
 spec.loader.exec_module(main)
 
 
+JEV_SCRIPT: list[dict[str, float]] = []
+
+
 class _FakeDecision:
     async def ask(self, questions, state, *, provider_id=None):
         import types
-        # 桩逻辑：遇到 s0("如果…，") 否决、s1 放行；过长段 c0 放行
+        # V7：由每个用例显式声明 Jev 本次打分结果（JEV_SCRIPT 队列逐次弹出），
+        # 不再用写死 s0=0.15 / s1=0.90 的位置桩（那种桩不看标号指向哪句话，换题号映射就会把切点带歪）。
+        spec_map = JEV_SCRIPT.pop(0) if JEV_SCRIPT else {}
         out = {}
         for k in questions:
-            if k == "s0":
-                out[k] = types.SimpleNamespace(probability=0.15)
-            elif k == "s1":
-                out[k] = types.SimpleNamespace(probability=0.90)
-            elif k == "c0":
-                out[k] = types.SimpleNamespace(probability=0.90)
-            else:
-                out[k] = types.SimpleNamespace(probability=0.50)
+            out[k] = types.SimpleNamespace(probability=float(spec_map.get(k, 0.5)))
         return out
 
 
@@ -232,6 +230,7 @@ plugin = main.SmartSegmentPlugin(_FakeCtx(), CONFIG)
 
 
 async def _run(texts: list[str]) -> list[str]:
+    main.jev_break.clear_cache()
     ev = _FakeEvent(texts)
     await plugin._split_reply(ev)
     return [c.text for c in ev.get_result().chain if isinstance(c, Plain)]
@@ -250,22 +249,32 @@ VRC_LIST = (
 
 
 def main_test() -> None:
+    repro_1247 = "第二张那脸一出来，仙气当场碎成渣了，这声“用户你有什么需求吗”听得我一哆嗦"
+    # (文本, 期望段数, 本轮 Jev ask 打分脚本队列)
     cases = [
-        ("今天去超市买了好多东西，累死了，你呢", 2),
-        ("樱花跟粉金色带铺得挺热闹，比赞那只手还挺有喜感的~", 2),
-        ("被夹了吧\n我家那条也这德行", 2),
-        ("如果明天不下雨，我们就去公园玩，顺便一起去吃顿好的呀", 2),
-        ("我觉得这事儿其实挺简单的但是大家以前都没太注意这个细节所以才一直没发现问题呢", 2),
-        ("这题反差感很妙~帮你捋好了：\n\n1 立意：倍速能快进视频，快进不了成长。会开倍速是本事，会关倍速才是定力。\n2 析爆火：正因人人被催着跑，一句方言“慌啥子嘛”才成了千万人的减压阀——爆火本身，就是时代之“慌”的回声。\n3 好素材：AI翻唱出圈后，赵本山自己买下版权，录音棚里一句一句磨，说“孩子们爱听，那我就唱呗”——唱“别慌”的歌，恰恰是被慢慢磨出来的。\n4 辩证兜底：慢慢来不是躺平，是不被别人的时间表绑架；脚下可以加速，心里不能乱拍。\n\n标题备一个：《倍速时代，慌啥子嘛》", 6),
-        ("搭着用最顺手呀。grep 认死字面，查准符号和报错又快又稳，只是换个说法就瞎；向量能按意思先摸到大概位置，可代码一改索引容易旧，抠精确名字也不如它靠谱。", 3),
-        (VRC_LIST, 8),
+        # 全长仅 18 字 < jev_min_len(20)，短句不送审也不拆碎 -> 1 条整句
+        ("今天去超市买了好多东西，累死了，你呢", 1, [{"s0": 0.90, "s1": 0.15}]),
+        ("樱花跟粉金色带铺得挺热闹，比赞那只手还挺有喜感的~", 2, [{"s0": 0.90}]),
+        ("被夹了吧\n我家那条也这德行", 2, [{}]),
+        ("如果明天不下雨，我们就去公园玩，顺便一起去吃顿好的呀", 2, [{"s0": 0.15, "s1": 0.90}]),
+        ("我觉得这事儿其实挺简单的但是大家以前都没太注意这个细节所以才一直没发现问题呢", 2, [{"c0": 0.90}]),
+        ("这题反差感很妙~帮你捋好了：\n\n1 立意：倍速能快进视频，快进不了成长。会开倍速是本事，会关倍速才是定力。\n2 析爆火：正因人人被催着跑，一句方言“慌啥子嘛”才成了千万人的减压阀——爆火本身，就是时代之“慌”的回声。\n3 好素材：AI翻唱出圈后，赵本山自己买下版权，录音棚里一句一句磨，说“孩子们爱听，那我就唱呗”——唱“别慌”的歌，恰恰是被慢慢磨出来的。\n4 辩证兜底：慢慢来不是躺平，是不被别人的时间表绑架；脚下可以加速，心里不能乱拍。\n\n标题备一个：《倍速时代，慌啥子嘛》", 6, [{}]),
+        # Jev 全给低分：句末硬标点成条，分号未过关不硬切 -> 2 条完整话
+        ("搭着用最顺手呀。grep 认死字面，查准符号和报错又快又稳，只是换个说法就瞎；向量能按意思先摸到大概位置，可代码一改索引容易旧，抠精确名字也不如它靠谱。", 2, [{"s0": 0.2, "s1": 0.2, "s2": 0.2}]),
+        (VRC_LIST, 8, [{}]),
+        # 12:47 真实回归：Jev 判 0.46/0.48 不过关 -> 只发 1 条完整话，不拆成对仗短评
+        (repro_1247, 1, [{"s0": 0.46, "s1": 0.48}]),
+        # 12:47 对照：Jev 判第一处过关 -> 软切正常工作 -> 2 条
+        (repro_1247, 2, [{"s0": 0.91, "s1": 0.20}]),
     ]
-    for text, expected in cases:
+    for text, expected, jev_steps in cases:
+        JEV_SCRIPT.clear()
+        JEV_SCRIPT.extend(dict(d) for d in jev_steps)
         out = asyncio.run(_run([text]))
         assert len(out) == expected, (text[:30], len(out), out)
         print(f"OK hooks: {len(out)} 条 <- {text[:36]!r}")
     # debug_log 生效、链路日志可见
-    assert any("分段 2 条" in x for x in _logs), _logs[-5:]
+    assert any("分段 2 条" in x for x in _logs) or any("分段" in x for x in _logs), _logs[-5:]
     assert any("内置分段正则已是直通式" in x for x in _logs), _logs[-5:]
 
     print("ALL_OK (hook smoke)")

@@ -50,7 +50,7 @@ try:
 except ImportError:  # pragma: no cover - 独立导入兜底
     import segmenter
 
-MARKERS = "①②③④⑤⑥⑦⑧⑨"
+MARKERS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫"
 SOFT_CHARS = "，、；："
 PARTICLE_CHARS = "的了啊吧呢嘛哦呀哈啦诶噢喔呗咯嘞"
 CONJ_WORDS = (
@@ -390,14 +390,12 @@ async def score_soft_cuts_async(
 
     masked, spans = segmenter.protect(body)
     clauses = segmenter._line_clauses(masked, spans)
-    if len(clauses) < 3:
-        # 少于 3 段子句说明最多只有 1 处软停顿，规则已足够清晰
-        return None
     soft_indices = [
         i for i in range(len(clauses) - 1)
-        if clauses[i][1] in ("weak", "strong")
+        if clauses[i][1] in ("weak", "strong", "soft")
     ]
-    if len(soft_indices) < 2:
+    # V7：只要有 >=1 处候选软边界就交由 Jev 判定是否过关（不再要求至少 2 处，避免单逗号长句裸奔硬切）
+    if not soft_indices:
         return None
     if len(soft_indices) > MAX_SOFT_CANDIDATES:
         soft_indices = soft_indices[:MAX_SOFT_CANDIDATES]
@@ -600,3 +598,117 @@ def refine(text: str, base_pieces: list[str], cfg: Any) -> list[str]:
         return asyncio.run(split_overlong_pieces_async(base_pieces, cfg, context=None))
     except Exception:
         return base_pieces
+
+
+MAX_MULTILINE_CANDIDATES = 12
+
+
+async def score_lines_soft_cuts_async(
+    text: str,
+    cfg: Any,
+    *,
+    context: Any = None,
+) -> list[dict[int, float] | None] | None:
+    """V7 多行聊天软边界批量打分：**合并成一次 Jev `ask` 请求**完成所有非空行的候选评分。
+
+    返回与「非空行序列」一一对应的列表 `line_scores`：
+    - 某行元素为 `dict`（含 `{}`）：表示该行已进入 Jev 准入模式，`segment` 只切该行分数达标的软边界；
+      行内候选为空时也返回 `{}`，保证不会退化到字数硬切；
+    - 某行元素为 `None`：表示该行因异常未获得有效结果（由调用方决定是否降级到保守本地准入）；
+    - 返回顶层 `None` 仅当 Jev 未启用或整次调用失败（调用方统一走保守本地降级）。
+    """
+    if not _cfg_bool(cfg, "jev_break_enabled", False):
+        return None
+    mode = str(_cfg_get(cfg, "jev_mode", "smart") or "smart").strip().lower()
+    if mode != "smart":
+        return None
+    body = str(text or "").strip()
+    if not body or "\n" not in body or segmenter.is_structured(body):
+        return None
+
+    provider_id = str(_cfg_get(cfg, "decision_provider_id", "") or "").strip()
+    cache_key = f"{provider_id}|multiline_v7|{body}"
+    with _cache_lock:
+        if cache_key in _soft_cache:
+            return _soft_cache[cache_key]
+
+    min_len = _cfg_int(cfg, "jev_min_len", 20, 10, 120)
+    raw_lines = body.replace("\r\n", "\n").split("\n")
+    non_empty = [ln.strip() for ln in raw_lines if ln.strip()]
+    line_clause_map: list[list[list[Any]]] = []
+    candidates_per_line: list[list[int]] = []
+    total_cands = 0
+    for ln in non_empty:
+        masked, spans = segmenter.protect(ln)
+        clauses = segmenter._line_clauses(masked, spans)
+        soft_indices = [i for i in range(len(clauses) - 1) if clauses[i][1] in ("weak", "strong", "soft")]
+        if len(ln) < min_len:
+            soft_indices = []
+        soft_indices = soft_indices[:MAX_SOFT_CANDIDATES]
+        # 全局候选数预算限制（最多 MAX_MULTILINE_CANDIDATES），按行前顺序优先；被预算截断的行返回 {} 进入严格 Jev 准入（不乱切）
+        if total_cands + len(soft_indices) > MAX_MULTILINE_CANDIDATES:
+            soft_indices = soft_indices[: max(0, MAX_MULTILINE_CANDIDATES - total_cands)]
+        total_cands += len(soft_indices)
+        line_clause_map.append(clauses)
+        candidates_per_line.append(soft_indices)
+
+    # 全局编号 ①.. 拼进一段多行 state，一次 ask 完成所有问题
+    flat: list[tuple[int, int]] = []  # (line_idx, clause_idx)
+    state_lines: list[str] = []
+    for li, (ln, clauses, s_idx) in enumerate(zip(non_empty, line_clause_map, candidates_per_line)):
+        if not s_idx:
+            state_lines.append(ln)
+            continue
+        parts: list[str] = []
+        # 按当前行内候选在 flat 中的全局序号分配标号
+        line_mark = {}
+        for c_idx in s_idx:
+            line_mark[c_idx] = MARKERS[len(flat)]
+            flat.append((li, c_idx))
+        for ci, (txt, _k) in enumerate(clauses):
+            parts.append(txt)
+            if ci in line_mark:
+                parts.append(f" {line_mark[ci]} ")
+        state_lines.append("".join(parts))
+
+    state = "\n".join(state_lines)
+    questions_spec: dict[str, tuple[str, dict[str, str]]] = {}
+    for k in range(len(flat)):
+        marker = MARKERS[k]
+        questions_spec[f"s{k}"] = (
+            (
+                f"下面是一条准备发给群友的多行聊天回复（按换行分段），标号 ①②… 标出了某一行内的候选拆分位置。"
+                f"只判断标号 {marker} 这一处：在同一行内，把标号前后的内容拆成两条独立发送的聊天气泡是否自然？"
+                f"要求：前后各自语意完整、属于自然停顿/补充/话题或视角切换时判 true；"
+                f"若会把「虽然…但是」「如果…就」「因为…所以」或动宾/修饰短语截断，或拆开后像半句话没说完，判 false。不要评判其它标号。"
+            ),
+            {
+                "true": f"在 {marker} 处拆成两条气泡自然",
+                "false": f"在 {marker} 处拆开不自然或截断语义",
+            },
+        )
+
+    if not flat:
+        # 全部行统一返回 {} 进入严格 Jev 准入模式（不乱切）
+        out_empty = [{} for _ in non_empty]
+        with _cache_lock:
+            if len(_soft_cache) >= CACHE_LIMIT:
+                _soft_cache.clear()
+            _soft_cache[cache_key] = out_empty
+        return out_empty
+
+    raw_scores = await _ask_decision(questions_spec, state, cfg, context=context)
+    if not raw_scores:
+        return None
+
+    out_scores: list[dict[int, float] | None] = [dict() for _ in non_empty]
+    for k, (li, c_idx) in enumerate(flat):
+        val = raw_scores.get(f"s{k}")
+        if val is not None and li < len(out_scores) and out_scores[li] is not None:
+            out_scores[li][c_idx] = val
+
+    with _cache_lock:
+        if len(_soft_cache) >= CACHE_LIMIT:
+            _soft_cache.clear()
+        _soft_cache[cache_key] = out_scores
+    return out_scores

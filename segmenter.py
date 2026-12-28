@@ -12,8 +12,8 @@
    结尾，以「，；：」结尾仅 0.1%；连续多发时约 46% 的边界前一条没有句末标点、
    后一条直接接文字。因此普通聊天允许在 `，；：` 处软切（切点处吃掉标点）。
 3. **语义边界分级**（V6.1）：`。！？!?` 与英文句点是硬句末，直接成条；`；：` 是强
-   语义点（并列/总分），累计够长就成条；`~ ～ … —` 是软收尾，够长才独立；逗号只
-   用于凑段长——下一条以 `；：` 结尾时优先补完当前语义单元再断。
+   语义点（并列/总分），累计够长就成条；`~ ～ … —` 是软收尾，够长才独立；逗号软切须经边界判定
+   过关（V7 起）——下一条以 `；：` 结尾时优先补完当前语义单元再断。
 4. **真正的问答/阐述长消息依靠结构与语义段落**：列表项、标题、表格行、代码块、
    空行是硬语义边界；列表项的「标题 + 链接 + 正文」是一个语义单元，可以保留
    换行；长句优先在句末（语义段落）断开；只有单个子句超过「段长目标 × 1.3」
@@ -36,7 +36,7 @@ from __future__ import annotations
 import math
 import re
 
-ENGINE_VERSION = "v6.2-adaptive-20261215"
+ENGINE_VERSION = "v7.0-gated-20261228"
 
 # ---------------------------------------------------------------- 受保护片段
 
@@ -60,9 +60,15 @@ PROTECT_PATTERNS = [
     (
         "abbrev",
         re.compile(
-            r"\b(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|vs|etc|e\.g|i\.e|U\.S|a\.m|p\.m)\.",
+            r"(?<![A-Za-z])(?:Mr|Mrs|Ms|Miss|Dr|Prof|St|Jr|Sr|vs|etc|e\.g|i\.e|U\.S|a\.m|p\.m)\.",
             re.I,
         ),
+    ),
+    # 点分英文昵称/标识符（如 F.Adestein、Ricklos.N.Z）：末段至少 2 个字母或后接数字/连字符，
+    # 避免把 R.I.P. / A.R.O.N.A 这类单字母缩写末尾的「.」吞进保护段导致后续断句失效。
+    (
+        "dotted_name",
+        re.compile(r"(?<![A-Za-z])(?:[A-Za-z]{1,12}\.)+(?:[A-Za-z]{2,12}|[A-Za-z]{1,12}[0-9_-][A-Za-z0-9_-]*)(?![A-Za-z])"),
     ),
     # 英文式缩写/首字母词：A.R.O.N.A / R.I.P / U.S. 这类「字母+点」的连写
     # 中间的点不是句末，SENT_END 的「. 后接大写字母」会把它们切开，
@@ -528,6 +534,68 @@ def _merge_pair(a, b):
     return a + "，" + b
 
 
+# V7 保守本地软边界准入阈值（只在无 Jev 分数时生效；绝不按 target 凑字数切）
+FALLBACK_SEMI_MIN_LEFT = 18      # 分号「；」左侧正文至少 18 字才视为本地并列强停顿过关
+FALLBACK_TILDE_MIN_LEFT = 12     # 波浪/省略号收尾左侧正文至少 12 字（或开头感叹省略号独立单元）
+FALLBACK_COMMA_MIN_LEFT = 45     # 普通逗号「，」仅在长流水句累计正文 >=45 字时才兜底过关
+MIN_SOFT_BUBBLE_CHARS = 4        # 切出的软气泡正文至少 4 字（防极短碎渣泡）
+
+_TRAIL_SOFT_CHARS = "，；：、,;:  \t~～…—。！？.!?"
+
+
+def _body_len(text: str) -> int:
+    """正文有效字数（去掉首尾软/硬标点与空白后）。"""
+    return len(str(text or "").strip().strip(_TRAIL_SOFT_CHARS).strip())
+
+
+def _is_interj_soft_tail(text: str) -> bool:
+    """是否属于开头感叹省略号语气单元（如「唔……」，本身独立成泡自然）。"""
+    return bool(_INTERJECTION_ELLIPSIS_RE.match(str(text or "").strip()))
+
+
+def _approved_soft_boundaries(items, *, jev_threshold=0.82, scores):
+    """V7 严格 Jev 软边界准入集合（下标 i 表示「在第 i 个子句后断」）。
+
+    仅当 `scores` 不为 None 时调用（`scores` 为 `{}` 也表示 Jev 模式生效）：
+    - 该边界必须**有 Jev 分数且 `>= jev_threshold`** 才过关；未评到的下标一律不过关；
+    - 左泡正文至少 `MIN_SOFT_BUBBLE_CHARS` 字（开头感叹省略号语气单元除外），右侧非空。
+    """
+    approved = set()
+    for i in range(len(items) - 1):
+        _t, kind = items[i]
+        if kind not in ("soft", "strong", "weak"):
+            continue
+        sc = scores.get(i)
+        if sc is None or sc < jev_threshold:
+            continue
+        left_text = "".join(t for t, _ in items[: i + 1])
+        if not _is_interj_soft_tail(left_text) and _body_len(left_text) < MIN_SOFT_BUBBLE_CHARS:
+            continue
+        approved.add(i)
+    return approved
+
+
+def _local_boundary_ok(kind_prev: str, prev_text: str, cur_buf: str, next_text: str) -> bool:
+    """V7 无 Jev 分数时的保守本地动态准入（按「当前气泡 buf」判断，绝不按行首累计）。"""
+    if kind_prev not in ("soft", "strong", "weak"):
+        return False
+    buf_len = _body_len(cur_buf)
+    rest_len = _body_len(next_text)
+    if kind_prev == "weak":
+        # 普通逗号：只在当前气泡已累积 >=45 字的长流水句里兜底切一刀，且右侧剩余内容完整
+        return buf_len >= FALLBACK_COMMA_MIN_LEFT and rest_len >= 6
+    if kind_prev == "strong":
+        t_stripped = str(prev_text or "").rstrip().rstrip(_CLOSER_CHARS).strip()
+        if not t_stripped.endswith("；"):
+            # 冒号「：」常引出解释（原因：解释），不在本地规则下无条件切开
+            return False
+        return buf_len >= FALLBACK_SEMI_MIN_LEFT and rest_len >= 5
+    # soft（~ ～ … —）：语气收尾，开头感叹省略号本身是完整语气单元；其余需当前泡正文 >=12 字
+    if _is_interj_soft_tail(cur_buf):
+        return True
+    return buf_len >= FALLBACK_TILDE_MIN_LEFT and rest_len >= 4
+
+
 def _pack_line_items(
     items,
     *,
@@ -541,77 +609,74 @@ def _pack_line_items(
 ):
     """同一行/unit 内的子句打包成 raw bubbles（保留原始标点，末尾统一清理）。
 
-    - **普通聊天**（``structured=False``）：
-      - 硬句末（`。！？!?`/句点）直接成条；
-      - 强语义点（`；：`）与软收尾（`~ … —`）达到 ``sentence_flush`` 成条；
-      - 逗号（`，`）用于凑段长（达到 ``target`` 或超 ``max_len`` 封口）；下一条以
-        ``；：`` 结尾且合起来不超 ``max_len`` 时优先补完当前语义单元再断；
-      - 若传入 ``soft_scores``（Jev 语义边界概率，按子句下标映射），高分边界
-        （``>= jev_threshold``）提前成条，低分强关联（``<= jev_veto``）不主动切断。
-    - **结构化单元**（``structured=True``，如一条列表项）：
-      一个分点本身就是完整语义单元，不因内部小句号把短点拆碎；只有单元内累计达到
-      ``structured_flush = max(sentence_flush, round(target * 0.65))``（或超过 ``target`` /
-      ``max_len``）时才在句末/分号处拆分。
+    V7 语义准入规则（普通聊天 ``structured=False``）：
+    - 硬句末（`。！？!?`/句点）自然独立成条（换行与结构边界由上层处理）；
+    - **所有软边界一律实行准入制**：
+      - `soft_scores is not None`（Jev 模式）：只看 `_approved_soft_boundaries`（分数 >= jev_threshold）；
+      - `soft_scores is None`（降级模式）：按当前气泡累计正文走 `_local_boundary_ok` 保守准入；
+      - `target` / `max_len` 不再驱动普通聊天的软切触发（杜绝凑字数硬切与「Jev 不赞成也切」）。
+
+    结构化单元（``structured=True``）：保持原有分点语义单元保护逻辑不变。
     """
+    if not structured:
+        approved = (
+            _approved_soft_boundaries(items, scores=soft_scores, jev_threshold=jev_threshold)
+            if soft_scores is not None
+            else None
+        )
+        remaining_after = [0] * len(items)
+        run_sum = 0
+        for k in range(len(items) - 1, -1, -1):
+            run_sum += _body_len(items[k][0])
+            remaining_after[k] = run_sum
+
+        bubbles, buf = [], ""
+        for idx, (text, kind) in enumerate(items):
+            if not buf:
+                buf = text
+            else:
+                bidx = idx - 1
+                prev_kind = items[bidx][1]
+                if approved is not None:
+                    can_cut = bidx in approved
+                else:
+                    rest_txt = "".join(t for t, _ in items[idx:])
+                    can_cut = _local_boundary_ok(prev_kind, items[bidx][0], buf, rest_txt)
+                if can_cut:
+                    bubbles.append(buf)
+                    buf = text
+                else:
+                    buf += text
+            if kind == "hard" and buf:
+                bubbles.append(buf)
+                buf = ""
+        if buf.strip():
+            bubbles.append(buf)
+        return bubbles
+
+    # ---- 结构化单元路径（保持原有语义单元保护行为）----
     structured_flush = max(sentence_flush, int(round(target * 0.60)))
     bubbles, buf = [], ""
     prev_kind = ""
-    prev_idx = -1
     for idx, (text, kind) in enumerate(items):
         if not buf:
             buf = text
         else:
             blen = len(buf.rstrip())
             clen = len(text)
-            sc = soft_scores.get(prev_idx) if (not structured and soft_scores) else None
-            if prev_kind in ("soft", "strong") or (structured and prev_kind == "hard"):
-                flush = blen >= target or blen + clen > max_len
-            elif sc is not None and prev_kind in ("weak", "strong"):
-                if sc >= jev_threshold and blen >= 5:
-                    flush = True
-                elif sc <= jev_veto and blen + clen <= max_len:
-                    flush = False
-                elif kind == "strong" and blen + clen <= max_len:
-                    flush = False
-                else:
-                    flush = blen >= target or blen + clen > max_len
-            elif kind == "strong" and blen + clen <= max_len:
-                flush = False
-            else:
-                flush = blen >= target or blen + clen > max_len
+            flush = blen >= target or blen + clen > max_len
             if flush:
                 bubbles.append(buf)
                 buf = text
             else:
                 buf += text
         prev_kind = kind
-        prev_idx = idx
-        if not structured:
-            if kind == "hard" and buf:
+        if kind in ("hard", "soft", "strong") and buf:
+            tail = buf.rstrip()
+            if len(tail) >= structured_flush:
                 bubbles.append(buf)
                 buf = ""
                 prev_kind = ""
-            elif kind in ("soft", "strong") and buf:
-                tail = buf.rstrip()
-                sc_cur = soft_scores.get(idx) if soft_scores else None
-                if sc_cur is not None and kind == "strong":
-                    if sc_cur <= jev_veto:
-                        continue
-                    if (sc_cur >= jev_threshold and len(tail) >= 5) or len(tail) >= sentence_flush:
-                        bubbles.append(buf)
-                        buf = ""
-                        prev_kind = ""
-                elif len(tail) >= sentence_flush or _INTERJECTION_ELLIPSIS_RE.match(tail.strip()):
-                    bubbles.append(buf)
-                    buf = ""
-                    prev_kind = ""
-        else:
-            if kind in ("hard", "soft", "strong") and buf:
-                tail = buf.rstrip()
-                if len(tail) >= structured_flush:
-                    bubbles.append(buf)
-                    buf = ""
-                    prev_kind = ""
     if buf.strip():
         bubbles.append(buf)
     return bubbles
@@ -642,6 +707,7 @@ def segment(
     cap_max=16,
     structured_enabled=True,
     soft_scores=None,
+    soft_scores_by_line=None,
     jev_threshold=0.82,
     jev_veto=0.35,
 ):
@@ -704,7 +770,11 @@ def segment(
             clauses = _line_clauses(line, spans)
             if not clauses:
                 continue
-            line_scores = soft_scores if (soft_scores and len(lines) == 1) else None
+            if soft_scores_by_line is not None:
+                # 多行逐行分数映射：某行值为 dict（含空 dict）表示 Jev 已评估该行；为 None 表示该行降级
+                line_scores = soft_scores_by_line[gi] if gi < len(soft_scores_by_line) else {}
+            else:
+                line_scores = soft_scores if len(lines) == 1 else None
             for bubble in _pack_line_items(
                 clauses,
                 target=target,
