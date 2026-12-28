@@ -2,7 +2,7 @@
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.16%2C%3C5-4f7cff)](https://github.com/AstrBotDevs/AstrBot)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.4.4-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.5-blue)](CHANGELOG.md)
 
 用「结构感知 + 分级硬边界 + 软边界语义准入」引擎替代 AstrBot 内置的单条正则分段：硬边界自然成条，软切一律经软边界判定过关后才允许，绝不按目标字数凑段长硬切。
 

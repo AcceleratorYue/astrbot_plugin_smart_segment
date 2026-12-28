@@ -36,7 +36,7 @@ from __future__ import annotations
 import math
 import re
 
-ENGINE_VERSION = "v7.1-overlong-aligned-20261228"
+ENGINE_VERSION = "v7.2-no-min-char-ban-20261228"
 
 # ---------------------------------------------------------------- 受保护片段
 

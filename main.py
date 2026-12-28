@@ -64,7 +64,7 @@ try:
 except ImportError:  # pragma: no cover - 极简测试桩环境
     TextPart = None  # type: ignore[assignment]
 
-VERSION = "0.4.4"
+VERSION = "0.4.5"
 LOG = "[SmartSegment]"
 
 # 高优先级的插件先跑。本插件要处理"最终真的会被发出去"的文本，所以排在
@@ -309,33 +309,22 @@ class SmartSegmentPlugin(Star):
             jev_veto=self._int("jev_veto_threshold", 35, 0, 70) / 100.0,
         )
 
-        # 收集本轮 Jev 已明确判低分（未过关）的软边界「后一子句前缀」，禁止过长补刀器对同一批位置重问后切开
+        # 边界归属分工：主分段已处理的标点软边界（无论过关已切还是未过关保留）一律不交给补刀重切；
+        # 补刀只评估主分段未覆盖的无标点气口（语气助词/连词处），既不推翻主分段判断也不误杀短原子句。
         blocked_prefixes: list[str] = []
-        if soft_scores is not None or soft_scores_by_line is not None:
-            try:
-                from . import segmenter as _seg_mod  # type: ignore
-            except Exception:
-                import segmenter as _seg_mod  # type: ignore
-            lines_for_block = [ln for ln in str(text or "").replace("\r\n", "\n").split("\n") if ln.strip()]
-            for li, ln in enumerate(lines_for_block):
-                sc_map = (
-                    soft_scores_by_line[li]
-                    if soft_scores_by_line is not None and li < len(soft_scores_by_line)
-                    else (soft_scores if len(lines_for_block) == 1 else None)
-                )
-                if not sc_map:
-                    continue
-                _m, _sp = _seg_mod.protect(ln)
-                cls = _seg_mod._line_clauses(_m, _sp)
-                for c_idx, prob in sc_map.items():
-                    try:
-                        is_low = float(prob) < jev_thr
-                    except Exception:
-                        is_low = False
-                    if is_low and 0 <= int(c_idx) < len(cls) - 1:
-                        right_clause = str(cls[int(c_idx) + 1][0] or "").strip()
-                        if len(right_clause) >= 4:
-                            blocked_prefixes.append(right_clause)
+        try:
+            from . import segmenter as _seg_mod  # type: ignore
+        except Exception:
+            import segmenter as _seg_mod  # type: ignore
+        lines_for_block = [ln for ln in str(text or "").replace("\r\n", "\n").split("\n") if ln.strip()]
+        for ln in lines_for_block:
+            _m, _sp = _seg_mod.protect(ln)
+            cls = _seg_mod._line_clauses(_m, _sp)
+            for c_idx in range(len(cls) - 1):
+                if cls[c_idx][1] in ("weak", "strong", "soft"):
+                    right_clause = str(cls[int(c_idx) + 1][0] or "").strip()
+                    if len(right_clause) >= 3:
+                        blocked_prefixes.append(right_clause)
 
         # 结构化回复按分点/语义单元分段，不再交给 Jev 按语气词拆散
         if jev_on and pieces and not (seg_kwargs.get("structured_enabled", True) and is_structured_text(text)):

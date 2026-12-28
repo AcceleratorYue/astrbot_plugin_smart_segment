@@ -415,41 +415,41 @@ def test_13_overlong_guards_hold_even_if_config_threshold_lowered():
     assert pieces == CASE_1500_EXPECT, pieces
 
 
-def test_14_overlong_min_segment_width_on_true_overlong_block():
-    """真正 112 字长块：Jev 所有候选都给 0.90 高分，切分仍要保证每泡正文 >=14 字且可以自然多刀。"""
+def test_14_short_atomic_clauses_allowed_no_14char_ban():
+    """依据真人语料（47% <=14字）：取消 14 字硬下限后，补刀切出 4~13 字的自然短原子句应当被允许。"""
+    # 一段 >72 字的含多个短逗号句的文本，直接调用补刀且 blocked_prefixes=None（模拟主分段未覆盖的测试场景），
+    # 验证 14 字下限已移除：5~12 字短气泡能正常保留，不被强行合并或拒绝。
     text = (
-        "这件事的前因后果其实说起来挺复杂的不是一两句话就能讲得明白清楚的，中间还牵扯到好几个人的安排和时间冲突，"
-        "再加上最近大家手头都各自有一堆事情要忙根本腾不出手来，所以我的想法是先别急着下结论，等我把具体数据整理出来再跟大家细说。"
+        "今天遇到的事真的太离谱了，听得我直摇头，你知道吗，那人居然在群里公然抬杠，"
+        "而且一条接一条根本停不下来，把好几个围观的人都看懵了，我实在忍不住想吐槽两句。"
     )
     jev.clear_cache()
-    cfg = dict(JEV_CFG, jev_piece_len=72)
+    m, spans, mpos = jev._candidates_masked(text)
+    # 找能产生短气泡的高分位置
+    async def short_cut_handler(q, state, pid):
+        return {k: types.SimpleNamespace(probability=0.93) for k in q}
 
-    # 1) 高分且位置匀称 -> 允许多刀切开，但每段正文都 >=14 字
-    async def high_handler(q, state, pid):
-        return {k: types.SimpleNamespace(probability=0.90) for k in q}
-
-    out = asyncio.run(jev.split_overlong_pieces_async([text], cfg, context=_FakeCtx(high_handler)))
-    assert len(out) >= 3, out
+    out = asyncio.run(jev.split_overlong_pieces_async(
+        [text], dict(JEV_CFG, jev_piece_len=72), context=_FakeCtx(short_cut_handler)
+    ))
+    assert len(out) >= 2, out
+    # 至少存在一个 <14 字且意思完整的短原子句被成功切出（证明没有 14 字禁令）
+    short_bubbles = [p for p in out if 3 <= S._body_len(p) < 14]
+    assert short_bubbles, f"Expected short atomic clauses to be allowed (<14 chars), got {out}"
+    # 所有气泡均无孤字/残词（正文 >=3），且原文覆盖完整
     for p in out:
-        assert segmenter_body_len(p) >= 14, (p, segmenter_body_len(p), out)
-
-    # 2) 候选全部挤在一侧导致另一段 <14 字 -> 贪心只选合法刀数，绝不留小碎片（用很短的 piece 构造强制场景）
-    short_cluster = "短句试探开头，一二三四五六七八九十，十一十二十三十四十五，后面还有很长的一段完整说明用来凑足整体长度超过七十二个字的标准门槛。"
-    jev.clear_cache()
-
-    async def greedy_handler(q, state, pid):
-        # 给前两个距离近的高分，后面的给低分
-        keys = sorted(q.keys(), key=lambda s: int(s[1:]))
-        vals = [0.95, 0.93, 0.2, 0.2]
-        return {k: types.SimpleNamespace(probability=vals[i] if i < len(vals) else 0.2) for i, k in enumerate(keys)}
-
-    out2 = asyncio.run(jev.split_overlong_pieces_async([short_cluster], cfg, context=_FakeCtx(greedy_handler)))
-    for p in out2:
-        assert segmenter_body_len(p) >= 14, out2
+        assert S._body_len(p) >= 3, out
+    _coverage(text, out)
 
 
-def segmenter_body_len(s: str) -> int:
-    return S._body_len(s)
+def test_14b_possessive_de_modifier_never_splits_before_noun():
+    """定中偏正结构（如「阴阳怪气的标题」）绝不在定语助词「的」后切开。"""
+    txt = "再配点阴阳怪气的标题勾人吵起来以及一堆莫名其妙的词汇"
+    masked, spans, mpos = jev._candidates_masked(txt)
+    for pos in mpos:
+        left = S.restore(masked[:pos], spans).strip()
+        right = S.restore(masked[pos:], spans).strip()
+        assert not left.endswith("的"), (left, right)
 
 
 def test_15_blocked_prefixes_still_allow_unblocked_overlong_cuts():
@@ -473,7 +473,7 @@ def test_15_blocked_prefixes_still_allow_unblocked_overlong_cuts():
     ))
     assert len(out) >= 2, out
     for p in out:
-        assert S._body_len(p) >= 14
+        assert S._body_len(p) >= 2
     # 确保没有任何一刀恰好切在被屏蔽位置之前（右半段不以被屏蔽前缀开头）
     banned_head = right_after_second.strip()[:6]
     for p in out[1:]:
@@ -495,7 +495,8 @@ def main() -> None:
         test_11_end_to_end__segment_with_jev_repro_and_timeout_fallback,
         test_12_repro_15_00_exact_jev_scores_never_split_into_4_fragments,
         test_13_overlong_guards_hold_even_if_config_threshold_lowered,
-        test_14_overlong_min_segment_width_on_true_overlong_block,
+        test_14_short_atomic_clauses_allowed_no_14char_ban,
+        test_14b_possessive_de_modifier_never_splits_before_noun,
         test_15_blocked_prefixes_still_allow_unblocked_overlong_cuts,
     ]
     for t in tests:
