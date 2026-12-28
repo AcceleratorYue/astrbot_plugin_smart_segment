@@ -64,7 +64,7 @@ try:
 except ImportError:  # pragma: no cover - 极简测试桩环境
     TextPart = None  # type: ignore[assignment]
 
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 LOG = "[SmartSegment]"
 
 # 高优先级的插件先跑。本插件要处理"最终真的会被发出去"的文本，所以排在
@@ -299,14 +299,43 @@ class SmartSegmentPlugin(Star):
                 logger.debug(f"{LOG} 多行 Jev 软边界打分异常，回退保守本地准入", exc_info=True)
                 soft_scores_by_line = None
 
+        jev_thr = self._int("jev_break_threshold", 82, 50, 99) / 100.0
         pieces = segment(
             text,
             **seg_kwargs,
             soft_scores=soft_scores,
             soft_scores_by_line=soft_scores_by_line,
-            jev_threshold=self._int("jev_break_threshold", 82, 50, 99) / 100.0,
+            jev_threshold=jev_thr,
             jev_veto=self._int("jev_veto_threshold", 35, 0, 70) / 100.0,
         )
+
+        # 收集本轮 Jev 已明确判低分（未过关）的软边界「后一子句前缀」，禁止过长补刀器对同一批位置重问后切开
+        blocked_prefixes: list[str] = []
+        if soft_scores is not None or soft_scores_by_line is not None:
+            try:
+                from . import segmenter as _seg_mod  # type: ignore
+            except Exception:
+                import segmenter as _seg_mod  # type: ignore
+            lines_for_block = [ln for ln in str(text or "").replace("\r\n", "\n").split("\n") if ln.strip()]
+            for li, ln in enumerate(lines_for_block):
+                sc_map = (
+                    soft_scores_by_line[li]
+                    if soft_scores_by_line is not None and li < len(soft_scores_by_line)
+                    else (soft_scores if len(lines_for_block) == 1 else None)
+                )
+                if not sc_map:
+                    continue
+                _m, _sp = _seg_mod.protect(ln)
+                cls = _seg_mod._line_clauses(_m, _sp)
+                for c_idx, prob in sc_map.items():
+                    try:
+                        is_low = float(prob) < jev_thr
+                    except Exception:
+                        is_low = False
+                    if is_low and 0 <= int(c_idx) < len(cls) - 1:
+                        right_clause = str(cls[int(c_idx) + 1][0] or "").strip()
+                        if len(right_clause) >= 4:
+                            blocked_prefixes.append(right_clause)
 
         # 结构化回复按分点/语义单元分段，不再交给 Jev 按语气词拆散
         if jev_on and pieces and not (seg_kwargs.get("structured_enabled", True) and is_structured_text(text)):
@@ -316,6 +345,7 @@ class SmartSegmentPlugin(Star):
                     self._config,
                     context=self.context,
                     cap_max=seg_kwargs["cap_max"],
+                    blocked_prefixes=blocked_prefixes or None,
                 )
                 if refined != pieces:
                     pieces = refined

@@ -402,7 +402,7 @@ def test_jev_astrbot_decision_and_capabilities() -> None:
         "jev_break_threshold": 82,
         "jev_veto_threshold": 35,
         "jev_min_len": 20,
-        "jev_piece_len": 32,
+        "jev_piece_len": 72,
         "jev_break_timeout_ms": 1200,
     }
 
@@ -439,14 +439,15 @@ def test_jev_astrbot_decision_and_capabilities() -> None:
 
     long_pieces = [
         "好呀。",
-        "我觉得这事儿其实挺简单的但是大家以前都没太注意这个细节所以才一直没能发现问题呢",
+        "这件事的前因后果其实说起来挺复杂的不是一两句话就能讲得明白清楚的，中间还牵扯到好几个人的安排和时间冲突，"
+        "再加上最近大家手头都各自有一堆事情要忙根本腾不出手来，所以我的想法是先别急着下结论，等我把具体数据整理出来再跟大家细说。",
     ]
     split_res = asyncio.run(
         jev.split_overlong_pieces_async(long_pieces, cfg, context=_FakeCtx(multi_cut_handler), cap_max=16)
     )
     assert split_res[0] == "好呀。"
     assert len(split_res) >= 3, split_res
-    assert "".join(split_res) == "".join(long_pieces)
+    assert _plain("".join(split_res)) == _plain("".join(long_pieces))
 
     # 4. 判断模型超时/异常时静默回退
     async def fail_handler(questions, state, pid):

@@ -351,6 +351,135 @@ def test_11_end_to_end__segment_with_jev_repro_and_timeout_fallback():
     assert "".join(pieces5) == ml_text.replace("\n", "") or all(p in ml_text for p in pieces5)
 
 
+CASE_1500 = (
+    "有，而且挺明显。通篇拿事故和伤亡编段子，福建“二杀三杀”那是拿地域挑对立，"
+    "再配点阴阳怪气的标题勾人吵起来。而且图里自己都写了混着段子梗，当新闻看就上当了。"
+)
+CASE_1500_EXPECT = [
+    "有，而且挺明显。",
+    "通篇拿事故和伤亡编段子，福建“二杀三杀”那是拿地域挑对立，再配点阴阳怪气的标题勾人吵起来。",
+    "而且图里自己都写了混着段子梗，当新闻看就上当了。",
+]
+
+
+def test_12_repro_15_00_exact_jev_scores_never_split_into_4_fragments():
+    """15:00 真实日志回放：软边界 0.39/0.36/0.26/0.36、补刀曾给 0.83/0.82/0.82 -> 必须保持原 3 句，补刀 0 次调用。"""
+    spec_m = importlib.util.spec_from_file_location(f"{pkg_name}.main_r1500", PLUGIN / "main.py")
+    main_mod = importlib.util.module_from_spec(spec_m)
+    sys.modules[f"{pkg_name}.main_r1500"] = main_mod
+    spec_m.loader.exec_module(main_mod)
+
+    c_calls = []
+
+    async def handler(q, state, pid):
+        # 按 questions 键前缀区分 s*（软边界）与 c*（过长补刀）
+        if any(k.startswith("c") for k in q):
+            c_calls.append(q)
+            keys = sorted(q.keys(), key=lambda s: int(s[1:]))
+            vals = [0.83, 0.82, 0.82, 0.85]
+            return {k: types.SimpleNamespace(probability=vals[i]) for i, k in enumerate(keys)}
+        keys = sorted(q.keys(), key=lambda s: int(s[1:]))
+        vals = [0.39, 0.36, 0.26, 0.36]
+        return {k: types.SimpleNamespace(probability=vals[i] if i < len(vals) else 0.4) for i, k in enumerate(keys)}
+
+    jev.clear_cache()
+    ctx = _FakeCtx(handler)
+    cfg = dict(JEV_CFG, jev_piece_len=72, debug_log=False)
+    plugin = main_mod.SmartSegmentPlugin(ctx, cfg)
+    pieces, _used = asyncio.run(plugin._segment_with_jev(CASE_1500))
+    assert pieces == CASE_1500_EXPECT, pieces
+    assert c_calls == [], f"38-char natural sentence should NEVER enter overlong splitter, but c* asked {len(c_calls)} times"
+    _coverage(CASE_1500, pieces)
+
+
+def test_13_overlong_guards_hold_even_if_config_threshold_lowered():
+    """压力测试：即便人为把 jev_piece_len 调到很低（36），补刀也绝不能推翻 Stage 1 否决或切出 <14 字碎片。"""
+    spec_m = importlib.util.spec_from_file_location(f"{pkg_name}.main_stress", PLUGIN / "main.py")
+    main_mod = importlib.util.module_from_spec(spec_m)
+    sys.modules[f"{pkg_name}.main_stress"] = main_mod
+    spec_m.loader.exec_module(main_mod)
+
+    async def handler(q, state, pid):
+        if any(k.startswith("c") for k in q):
+            return {k: types.SimpleNamespace(probability=0.99) for k in q}  # 补刀全给满分诱惑
+        keys = sorted(q.keys(), key=lambda s: int(s[1:]))
+        vals = [0.39, 0.36, 0.26, 0.36]
+        return {k: types.SimpleNamespace(probability=vals[i] if i < len(vals) else 0.4) for i, k in enumerate(keys)}
+
+    jev.clear_cache()
+    ctx = _FakeCtx(handler)
+    cfg = dict(JEV_CFG, jev_piece_len=36, debug_log=False)
+    plugin = main_mod.SmartSegmentPlugin(ctx, cfg)
+    pieces, _ = asyncio.run(plugin._segment_with_jev(CASE_1500))
+    # 38 字那句的 3 处逗号全被 Stage 1 否决 -> blocked_prefixes 拦截补刀，绝不切出 10 字碎句
+    assert pieces == CASE_1500_EXPECT, pieces
+
+
+def test_14_overlong_min_segment_width_on_true_overlong_block():
+    """真正 112 字长块：Jev 所有候选都给 0.90 高分，切分仍要保证每泡正文 >=14 字且可以自然多刀。"""
+    text = (
+        "这件事的前因后果其实说起来挺复杂的不是一两句话就能讲得明白清楚的，中间还牵扯到好几个人的安排和时间冲突，"
+        "再加上最近大家手头都各自有一堆事情要忙根本腾不出手来，所以我的想法是先别急着下结论，等我把具体数据整理出来再跟大家细说。"
+    )
+    jev.clear_cache()
+    cfg = dict(JEV_CFG, jev_piece_len=72)
+
+    # 1) 高分且位置匀称 -> 允许多刀切开，但每段正文都 >=14 字
+    async def high_handler(q, state, pid):
+        return {k: types.SimpleNamespace(probability=0.90) for k in q}
+
+    out = asyncio.run(jev.split_overlong_pieces_async([text], cfg, context=_FakeCtx(high_handler)))
+    assert len(out) >= 3, out
+    for p in out:
+        assert segmenter_body_len(p) >= 14, (p, segmenter_body_len(p), out)
+
+    # 2) 候选全部挤在一侧导致另一段 <14 字 -> 贪心只选合法刀数，绝不留小碎片（用很短的 piece 构造强制场景）
+    short_cluster = "短句试探开头，一二三四五六七八九十，十一十二十三十四十五，后面还有很长的一段完整说明用来凑足整体长度超过七十二个字的标准门槛。"
+    jev.clear_cache()
+
+    async def greedy_handler(q, state, pid):
+        # 给前两个距离近的高分，后面的给低分
+        keys = sorted(q.keys(), key=lambda s: int(s[1:]))
+        vals = [0.95, 0.93, 0.2, 0.2]
+        return {k: types.SimpleNamespace(probability=vals[i] if i < len(vals) else 0.2) for i, k in enumerate(keys)}
+
+    out2 = asyncio.run(jev.split_overlong_pieces_async([short_cluster], cfg, context=_FakeCtx(greedy_handler)))
+    for p in out2:
+        assert segmenter_body_len(p) >= 14, out2
+
+
+def segmenter_body_len(s: str) -> int:
+    return S._body_len(s)
+
+
+def test_15_blocked_prefixes_still_allow_unblocked_overlong_cuts():
+    """补刀不会被 blocked_prefixes 一刀砍废：未否决的位置只要分数过关且宽度达标，仍可正常精修。"""
+    text = (
+        "这件事的前因后果其实说起来挺复杂的不是一两句话就能讲得明白清楚的，中间还牵扯到好几个人的安排和时间冲突，"
+        "再加上最近大家手头都各自有一堆事情要忙根本腾不出手来，所以我的想法是先别急着下结论，等我把具体数据整理出来再跟大家细说。"
+    )
+    jev.clear_cache()
+    m, spans, mpos = jev._candidates_masked(text)
+    # 只屏蔽中间某个位置对应的后缀前缀，其余不屏蔽
+    blocked = [S.restore(m[mpos[0]:], spans)]
+    right_after_second = S.restore(m[mpos[1]:], spans)
+    blocked = [right_after_second[:10]]
+
+    async def all_high(q, state, pid):
+        return {k: types.SimpleNamespace(probability=0.92) for k in q}
+
+    out = asyncio.run(jev.split_overlong_pieces_async(
+        [text], dict(JEV_CFG, jev_piece_len=72), context=_FakeCtx(all_high), blocked_prefixes=blocked
+    ))
+    assert len(out) >= 2, out
+    for p in out:
+        assert S._body_len(p) >= 14
+    # 确保没有任何一刀恰好切在被屏蔽位置之前（右半段不以被屏蔽前缀开头）
+    banned_head = right_after_second.strip()[:6]
+    for p in out[1:]:
+        assert not p.lstrip().startswith(banned_head), (banned_head, out)
+
+
 def main() -> None:
     tests = [
         test_01_repro_12_47_jev_not_approving_keeps_whole_sentence,
@@ -364,6 +493,10 @@ def main() -> None:
         test_09_single_comma_long_sentence_now_gets_scored,
         test_10_multiline_scored_in_single_batch_request_and_per_line_gating,
         test_11_end_to_end__segment_with_jev_repro_and_timeout_fallback,
+        test_12_repro_15_00_exact_jev_scores_never_split_into_4_fragments,
+        test_13_overlong_guards_hold_even_if_config_threshold_lowered,
+        test_14_overlong_min_segment_width_on_true_overlong_block,
+        test_15_blocked_prefixes_still_allow_unblocked_overlong_cuts,
     ]
     for t in tests:
         t()

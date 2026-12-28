@@ -174,7 +174,7 @@ def _candidates_masked(text: str, limit: int = MAX_OVERLONG_CANDIDATES) -> tuple
         for other in picked:
             lo, hi = min(pos, other), max(pos, other)
             between = segmenter.restore(masked[lo:hi], spans).strip()
-            if len(between) < 5:
+            if segmenter._body_len(between) < 10:
                 ok = False
                 break
         if ok:
@@ -480,22 +480,63 @@ def _overlong_eligible(piece: str, min_len: int) -> bool:
     return len(plain) >= min_len
 
 
+MIN_OVERLONG_SEG_CHARS = 14
+
+
+def _prefix_matches_blocked(right_text: str, blocked_prefixes: list[str]) -> bool:
+    """判断候选切点右侧文本是否紧接「主分段 Jev 已明确否决的边界后一子句」。"""
+    rt = str(right_text or "").lstrip("，、；： \t").strip()
+    if len(rt) < 4:
+        return False
+    for bp in blocked_prefixes or []:
+        b_norm = str(bp or "").lstrip("，、；： \t").strip()
+        if len(b_norm) < 4:
+            continue
+        k = min(6, len(b_norm))
+        if rt[:k] == b_norm[:k]:
+            return True
+    return False
+
+
+def _split_respects_min_width(masked: str, spans: list[str], positions: list[int]) -> list[str] | None:
+    """执行候选切分并做最小宽度后置校验：任一切出段正文 < MIN_OVERLONG_SEG_CHARS 则返回 None。"""
+    res = _apply_masked_cuts(masked, spans, positions)
+    if len(res) <= 1:
+        return None
+    for s in res:
+        if segmenter._body_len(s) < MIN_OVERLONG_SEG_CHARS:
+            return None
+    return res
+
+
 async def split_overlong_pieces_async(
     pieces: list[str],
     cfg: Any,
     *,
     context: Any = None,
     cap_max: int = 16,
+    blocked_prefixes: list[str] | None = None,
 ) -> list[str]:
-    """对规则分段后依然过长的无换行片段，用 Jev 选出自然停顿（支持多刀）。"""
+    """对主分段后**真正超长**的无换行片段做 Jev 语义精修切分（V7.1 与主分段同一准入标准）。
+
+    V7.1 防碎片铁律：
+    1. **不推翻主分段语义否决**：主分段刚判 < `jev_threshold` 的边界，其后一子句前缀列入
+       ``blocked_prefixes``，落在这些位置的候选一律排除，绝不换一套宽松问法重问切开；
+    2. **最小成泡正文宽度约束**：贪心按分数从高到低试选切点，每次试切后都要求切出的每一泡
+       正文（不含标点空白）≥ ``MIN_OVERLONG_SEG_CHARS``（14 字），不满足的切点直接放弃；
+       最终整次结果再做一次后置校验，任何一泡过短则整次补刀作废、保留原段；
+    3. **只处理真正超长块**：默认触发长度 ``jev_piece_len=72``（真人语料 P95≈36/P99≈76，
+       三四十字的完整句是正常表达，不是需要补刀的臃肿段）。
+    """
     if not pieces or not _cfg_bool(cfg, "jev_break_enabled", False):
         return pieces
-    min_piece_len = _cfg_int(cfg, "jev_piece_len", 36, 20, 200)
+    min_piece_len = _cfg_int(cfg, "jev_piece_len", 72, 20, 200)
     threshold = _cfg_int(cfg, "jev_break_threshold", 82, 50, 99) / 100.0
     provider_id = str(_cfg_get(cfg, "decision_provider_id", "") or "").strip()
+    blocked_key = "|".join(sorted(str(b or "")[:8] for b in (blocked_prefixes or [])))
 
     out: list[str] = []
-    # 最多处理前 2 个过长段，控制单轮延迟
+    # 最多处理前 2 个真正过长段，控制单轮延迟
     asked_count = 0
     for piece in pieces:
         if not _overlong_eligible(piece, min_piece_len) or asked_count >= 2 or len(out) >= cap_max:
@@ -503,7 +544,7 @@ async def split_overlong_pieces_async(
             continue
 
         body = _clean(piece)
-        cache_key = f"{provider_id}|{int(threshold * 100)}|{body}"
+        cache_key = f"{provider_id}|overlong_v7_1|{int(threshold * 100)}|{blocked_key}|{body}"
         with _cache_lock:
             cached = _overlong_cache.get(cache_key)
             has_cache = cache_key in _overlong_cache
@@ -512,6 +553,11 @@ async def split_overlong_pieces_async(
             continue
 
         masked, spans, mpos = _candidates_masked(body, limit=MAX_OVERLONG_CANDIDATES)
+        if blocked_prefixes and mpos:
+            mpos = [
+                pos for pos in mpos
+                if not _prefix_matches_blocked(segmenter.restore(masked[pos:], spans), blocked_prefixes)
+            ]
         if not mpos:
             out.append(piece)
             continue
@@ -530,14 +576,15 @@ async def split_overlong_pieces_async(
             marker = MARKERS[idx]
             questions_spec[f"c{idx}"] = (
                 (
-                    f"文本里有若干用 ①②③ 标出的位置。只判断标号 {marker} 这一处："
-                    f"把它拆成两条独立聊天消息是否自然。要求：标号前后各自是能独立成句的语义单元，"
-                    f"且没有把词或固定搭配拆开（如「只|能」「这|个」都不行）。满足判 true，否则 false。"
-                    f"不要评判其它标号。"
+                    f"下面是一段较长的聊天文字，用 ①②③ 标出了若干候选断开位置。只判断标号 {marker} 这一处："
+                    f"在这里把原话拆成前后两条独立发送的聊天气泡是否自然？"
+                    f"要求：拆开后前后各自是一段语意完整、能独立成句的聊天内容（不能是过短的修饰短语、"
+                    f"承接省略残句或半截名词短语），且属于自然的停顿、补充或话题切换；"
+                    f"若切断固定搭配、动宾或修饰结构，或拆出来像半句话/碎句子，判 false。不要评判其它标号。"
                 ),
                 {
-                    "true": f"在 {marker} 处断开自然",
-                    "false": f"在 {marker} 处断开不自然",
+                    "true": f"在 {marker} 处拆开自然且两段各自完整",
+                    "false": f"在 {marker} 处拆开不自然或产生碎片",
                 },
             )
 
@@ -546,28 +593,35 @@ async def split_overlong_pieces_async(
             out.append(piece)
             continue
 
-        # 选出所有达到阈值的切点（若数量受 cap_max 限制，优先高分）
         hits = []
         for idx, pos in enumerate(mpos):
             sc = raw_scores.get(f"c{idx}", 0.0)
             if sc >= threshold:
                 hits.append((sc, pos, MARKERS[idx]))
-        if not hits:
+
+        # 贪心按分数从高到低试选切点：只有保证切后每一泡都 >= MIN_OVERLONG_SEG_CHARS 才采纳该刀
+        hits.sort(key=lambda x: -x[0])
+        max_new_cuts = max(1, min(3, cap_max - len(out)))
+        accepted_pos: list[int] = []
+        hit_by_pos = {pos: (sc, mk) for sc, pos, mk in hits}
+        for _sc, pos, _mk in hits:
+            if len(accepted_pos) >= max_new_cuts:
+                break
+            trial = sorted(accepted_pos + [pos])
+            if _split_respects_min_width(masked, spans, trial) is not None:
+                accepted_pos = trial
+
+        split_result = (
+            _split_respects_min_width(masked, spans, accepted_pos) if accepted_pos else None
+        )
+        if split_result is None:
             with _cache_lock:
                 if len(_overlong_cache) >= CACHE_LIMIT:
                     _overlong_cache.clear()
                 _overlong_cache[cache_key] = None
             out.append(piece)
-            continue
-
-        max_new_cuts = max(1, min(3, cap_max - len(out)))
-        if len(hits) > max_new_cuts:
-            hits.sort(key=lambda x: -x[0])
-            hits = hits[:max_new_cuts]
-        accepted_pos = sorted(pos for _, pos, _ in hits)
-        split_result = _apply_masked_cuts(masked, spans, accepted_pos)
-        if len(split_result) <= 1:
-            out.append(piece)
+            if _cfg_bool(cfg, "debug_log", False):
+                logger.info("[SmartSegment] Jev 过长段补刀未找到满足最小宽度的过关切点，保留原段")
             continue
 
         with _cache_lock:
@@ -576,10 +630,11 @@ async def split_overlong_pieces_async(
             _overlong_cache[cache_key] = split_result
 
         if _cfg_bool(cfg, "debug_log", False):
+            chosen = [hit_by_pos[p] for p in sorted(accepted_pos) if p in hit_by_pos]
             logger.info(
                 "[SmartSegment] Jev 过长段切分 %s -> %s",
-                ", ".join(f"{mk}={sc:.2f}" for sc, _, mk in hits),
-                [s[:20] for s in split_result],
+                ", ".join(f"{mk}={sc:.2f}" for sc, mk in chosen),
+                [s[:24] for s in split_result],
             )
         out.extend(split_result)
 
